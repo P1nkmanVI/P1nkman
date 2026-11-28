@@ -107,8 +107,14 @@ const _: () = assert!(size_of::<KeyState>() == 12 && size_of::<PadState>() == 28
 
 /// Host input, or a fake in tests.
 trait Source: Send {
+    /// Runs once on the poll thread before the first device sample.
+    fn initialize(&mut self) {}
     /// The pad in host slot `slot`, `None` when the slot is empty.
     fn pad(&mut self, slot: usize) -> Option<PadState>;
+    /// Samples all pads together so additional host APIs can fill free slots.
+    fn pads(&mut self) -> [Option<PadState>; PADS] {
+        std::array::from_fn(|slot| self.pad(slot))
+    }
     /// Keys held down; none while the title's window lacks focus.
     fn keys(&mut self) -> Vec<KeyState>;
     /// Motor speeds: low frequency (left), high frequency (right).
@@ -416,6 +422,7 @@ impl Hub {
         let hub = Hub::new(source, one_pad());
         hub.poll();
         std::thread::spawn(move || {
+            lock(&hub.source).initialize();
             loop {
                 std::thread::sleep(POLL);
                 hub.poll();
@@ -432,7 +439,7 @@ impl Hub {
     fn poll(&self) {
         let (pads, keys) = {
             let mut source = lock(&self.source);
-            let pads: [_; PADS] = std::array::from_fn(|slot| source.pad(slot));
+            let pads = source.pads();
             (pads, source.keys())
         };
         let events = self.state().poll(&self.devices, self.one_pad, pads, keys);
@@ -836,7 +843,7 @@ fn forget(this: This, token: u64) {
 extern "system" fn stop_callback(this: This, token: u64) {
     forget(this, token);
 }
-/// Stops the callback, then waits up to `timeout` µs for a call of it that
+/// Stops the callback, then waits up to `timeout` Âµs for a call of it that
 /// is running; false on time-out, or from inside that callback (it cannot
 /// wait for itself), as documented. Either way it is never called again.
 extern "system" fn unregister_callback(this: This, token: u64, timeout: u64) -> bool {
@@ -1134,11 +1141,20 @@ mod host {
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         GetForegroundWindow, GetWindowThreadProcessId,
     };
+    use windows::Gaming::Input::{Gamepad, GamepadReading};
+    use windows::Win32::System::WinRT::{RO_INIT_MULTITHREADED, RoInitialize};
 
     use super::*;
 
     /// Asking XInput about an empty slot is slow; look again this often.
     const EMPTY_SLOT_RECHECK: Duration = Duration::from_secs(1);
+    /// Native (non-XInput) pads are rescanned this often.
+    const GAMEPAD_SCAN: Duration = Duration::from_secs(2);
+    /// A stick at rest can report a few hundred counts; this title turns that
+    /// into a camera that drifts on its own. Full deflections are untouched.
+    const STICK_DEADZONE: f32 = 0.08;
+    const TRIGGER_DEADZONE: u8 = 2;
+    const GAMEPAD_TRIGGER_DEADZONE: f64 = 0.01;
 
     const BUTTONS: [(u16, u32); 14] = [
         (XINPUT_GAMEPAD_START, MENU),
@@ -1157,16 +1173,32 @@ mod host {
         (XINPUT_GAMEPAD_RIGHT_THUMB, RIGHT_STICK),
     ];
 
-    /// Raw values, no dead zone: titles apply their own.
+    /// Small values at rest are zero: a pad through a remapper can report a
+    /// few hundred counts on a stick, and this title turns that into a
+    /// camera that drifts on its own. Full deflections are untouched.
     pub(super) fn convert(pad: &XINPUT_GAMEPAD) -> PadState {
-        let stick = |v: i16| (f32::from(v) / 32767.0).max(-1.0);
+        let stick = |v: i16| {
+            let value = (f32::from(v) / 32767.0).max(-1.0);
+            if value.abs() < STICK_DEADZONE {
+                0.0
+            } else {
+                value
+            }
+        };
+        let trigger = |v: u8| {
+            if v <= TRIGGER_DEADZONE {
+                0.0
+            } else {
+                f32::from(v) / 255.0
+            }
+        };
         PadState {
             buttons: BUTTONS
                 .iter()
                 .filter(|(host, _)| pad.wButtons & host != 0)
                 .fold(0, |all, (_, bit)| all | bit),
-            left_trigger: f32::from(pad.bLeftTrigger) / 255.0,
-            right_trigger: f32::from(pad.bRightTrigger) / 255.0,
+            left_trigger: trigger(pad.bLeftTrigger),
+            right_trigger: trigger(pad.bRightTrigger),
             left_x: stick(pad.sThumbLX),
             left_y: stick(pad.sThumbLY),
             right_x: stick(pad.sThumbRX),
@@ -1174,12 +1206,462 @@ mod host {
         }
     }
 
-    #[derive(Default)]
+    /// A native Windows.Gaming.Input pad: a DualShock 4 over Bluetooth, say,
+    /// which XInput does not list.
+    pub(super) fn convert_gamepad(reading: &GamepadReading) -> PadState {
+        let stick = |v: f64| {
+            let value = v.clamp(-1.0, 1.0) as f32;
+            if value.abs() < STICK_DEADZONE {
+                0.0
+            } else {
+                value
+            }
+        };
+        let trigger = |v: f64| {
+            if v <= GAMEPAD_TRIGGER_DEADZONE {
+                0.0
+            } else {
+                v.clamp(0.0, 1.0) as f32
+            }
+        };
+        PadState {
+            // Menu through RightThumbstick; paddles are not on this title's pad.
+            buttons: reading.Buttons.0 & 0x3fff,
+            left_trigger: trigger(reading.LeftTrigger),
+            right_trigger: trigger(reading.RightTrigger),
+            left_x: stick(reading.LeftThumbstickX),
+            left_y: stick(reading.LeftThumbstickY),
+            right_x: stick(reading.RightThumbstickX),
+            right_y: stick(reading.RightThumbstickY),
+        }
+    }
+
+    /// A DualShock 4 read straight from HID: over Bluetooth it is not an
+    /// XInput pad, and this host's Windows.Gaming.Input does not list it.
+    mod ds4 {
+        use std::sync::{Arc, Mutex};
+        use std::time::{Duration, Instant};
+
+        use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
+            DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, SP_DEVICE_INTERFACE_DATA,
+            SP_DEVICE_INTERFACE_DETAIL_DATA_W, SetupDiDestroyDeviceInfoList,
+            SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW,
+            SetupDiGetDeviceInterfaceDetailW,
+        };
+        use windows_sys::Win32::Devices::HumanInterfaceDevice::{
+            HIDD_ATTRIBUTES, HidD_GetAttributes, HidD_GetHidGuid,
+        };
+        use windows_sys::Win32::Foundation::{
+            CloseHandle, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE,
+        };
+        use windows_sys::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING, ReadFile,
+        };
+
+        use super::TRIGGER_DEADZONE;
+        use super::super::{
+            A, B, DOWN, LEFT, LEFT_SHOULDER, LEFT_STICK, MENU, PadState, RIGHT, RIGHT_SHOULDER,
+            RIGHT_STICK, UP, VIEW, X, Y, lock,
+        };
+
+        /// Sony's vendor id, and the DualShock 4's product ids (USB and
+        /// Bluetooth).
+        const SONY: u16 = 0x054C;
+        const PRODUCTS: [u16; 2] = [0x05C4, 0x09CC];
+        /// Enough for the largest report the pad declares.
+        const REPORT: usize = 600;
+        const RESCAN: Duration = Duration::from_secs(3);
+        /// No report for this long means the pad went away.
+        const STALE: Duration = Duration::from_secs(1);
+        /// The sticks rest a little off centre (this unit about 15 counts on
+        /// one axis), and the title turns that into a camera that drifts.
+        const DEADZONE: f32 = 0.15;
+
+        pub(super) struct Ds4 {
+            latest: Arc<Mutex<Option<(Instant, PadState)>>>,
+            started: bool,
+        }
+
+        impl Default for Ds4 {
+            fn default() -> Self {
+                Self {
+                    latest: Arc::new(Mutex::new(None)),
+                    started: false,
+                }
+            }
+        }
+
+        impl Ds4 {
+            /// Reads the pad on its own thread from now on.
+            pub(super) fn start(&mut self) {
+                if self.started {
+                    return;
+                }
+                self.started = true;
+                let latest = Arc::clone(&self.latest);
+                std::thread::spawn(move || {
+                    loop {
+                        for path in paths() {
+                            if let Some(handle) = open(&path) {
+                                read(handle, &latest);
+                                // SAFETY: opened above and closed once here.
+                                unsafe { CloseHandle(handle) };
+                            }
+                        }
+                        std::thread::sleep(RESCAN);
+                    }
+                });
+            }
+
+            /// The latest reading, or none while the pad is gone.
+            pub(super) fn state(&self) -> Option<PadState> {
+                let latest = lock(&self.latest);
+                latest
+                    .as_ref()
+                    .filter(|(at, _)| at.elapsed() < STALE)
+                    .map(|(_, state)| *state)
+            }
+        }
+
+        /// The device paths of every present DualShock 4.
+        fn paths() -> Vec<String> {
+            let mut guid = windows_sys::core::GUID {
+                data1: 0,
+                data2: 0,
+                data3: 0,
+                data4: [0; 8],
+            };
+            // SAFETY: the call only fills the GUID.
+            unsafe { HidD_GetHidGuid(&mut guid) };
+
+            let mut paths = Vec::new();
+            // SAFETY: standard SetupAPI enumeration; every handle is freed.
+            unsafe {
+                let set = SetupDiGetClassDevsW(
+                    &guid,
+                    std::ptr::null(),
+                    std::ptr::null_mut(),
+                    DIGCF_PRESENT | DIGCF_DEVICEINTERFACE,
+                );
+                if set == INVALID_HANDLE_VALUE as isize {
+                    return paths;
+                }
+                let mut index = 0;
+                loop {
+                    let mut data = SP_DEVICE_INTERFACE_DATA {
+                        cbSize: std::mem::size_of::<SP_DEVICE_INTERFACE_DATA>() as u32,
+                        ..Default::default()
+                    };
+                    if SetupDiEnumDeviceInterfaces(set, std::ptr::null(), &guid, index, &mut data) == 0
+                    {
+                        break;
+                    }
+                    index += 1;
+                    let mut required = 0;
+                    SetupDiGetDeviceInterfaceDetailW(
+                        set,
+                        &data,
+                        std::ptr::null_mut(),
+                        0,
+                        &mut required,
+                        std::ptr::null_mut(),
+                    );
+                    if required == 0 {
+                        continue;
+                    }
+                    // Words, so the cast below is aligned.
+                    let mut detail = vec![0u32; required as usize / 4 + 1];
+                    let detail =
+                        detail.as_mut_ptr().cast::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>();
+                    (*detail).cbSize =
+                        std::mem::size_of::<SP_DEVICE_INTERFACE_DETAIL_DATA_W>() as u32;
+                    if SetupDiGetDeviceInterfaceDetailW(
+                        set,
+                        &data,
+                        detail,
+                        required,
+                        &mut required,
+                        std::ptr::null_mut(),
+                    ) == 0
+                    {
+                        continue;
+                    }
+                    // `cbSize` is a u32, then the NUL-terminated path.
+                    let name = detail.cast::<u16>().add(2);
+                    let mut len = 0;
+                    while *name.add(len) != 0 {
+                        len += 1;
+                    }
+                    let path = String::from_utf16_lossy(std::slice::from_raw_parts(name, len));
+                    if is_pad(&path) {
+                        tracing::debug!(%path, "DualShock 4 found");
+                        paths.push(path);
+                    }
+                }
+                SetupDiDestroyDeviceInfoList(set);
+            }
+            paths
+        }
+
+        /// Whether this HID interface belongs to a DualShock 4.
+        fn is_pad(path: &str) -> bool {
+            let Some(handle) = open(path) else {
+                return false;
+            };
+            let mut attributes = HIDD_ATTRIBUTES {
+                Size: std::mem::size_of::<HIDD_ATTRIBUTES>() as u32,
+                VendorID: 0,
+                ProductID: 0,
+                VersionNumber: 0,
+            };
+            // SAFETY: the handle is open and the struct is ours.
+            let pad = unsafe { HidD_GetAttributes(handle, &mut attributes) }
+                && attributes.VendorID == SONY
+                && PRODUCTS.contains(&attributes.ProductID);
+            // SAFETY: closed once.
+            unsafe { CloseHandle(handle) };
+            pad
+        }
+
+        fn open(path: &str) -> Option<HANDLE> {
+            let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+            // SAFETY: the name is NUL-terminated; HID allows shared reads.
+            let handle = unsafe {
+                CreateFileW(
+                    wide.as_ptr(),
+                    GENERIC_READ,
+                    FILE_SHARE_READ | FILE_SHARE_WRITE,
+                    std::ptr::null(),
+                    OPEN_EXISTING,
+                    0,
+                    std::ptr::null_mut(),
+                )
+            };
+            (!handle.is_null() && handle != INVALID_HANDLE_VALUE).then_some(handle)
+        }
+
+        /// Reads until the pad goes away, keeping the latest reading.
+        fn read(handle: HANDLE, latest: &Mutex<Option<(Instant, PadState)>>) {
+            let mut buffer = [0u8; REPORT];
+            let mut first = true;
+            loop {
+                let mut count = 0u32;
+                // SAFETY: the buffer is ours and covers the largest report.
+                let ok = unsafe {
+                    ReadFile(
+                        handle,
+                        buffer.as_mut_ptr(),
+                        buffer.len() as u32,
+                        &mut count,
+                        std::ptr::null_mut(),
+                    )
+                };
+                if ok == 0 || count == 0 {
+                    return;
+                }
+                if let Some(state) = decode(&buffer[..count as usize]) {
+                    if first {
+                        first = false;
+                        tracing::debug!("DualShock 4 reading");
+                    }
+                    *lock(latest) = Some((Instant::now(), state));
+                }
+            }
+        }
+
+        /// One reading from the first attached pad, for the hardware test.
+        #[cfg(test)]
+        pub(super) fn sample() -> Option<PadState> {
+            let path = paths().into_iter().next()?;
+            let handle = open(&path)?;
+            let mut buffer = [0u8; REPORT];
+            let mut count = 0u32;
+            // SAFETY: the buffer is ours and covers the largest report.
+            let ok = unsafe {
+                ReadFile(
+                    handle,
+                    buffer.as_mut_ptr(),
+                    buffer.len() as u32,
+                    &mut count,
+                    std::ptr::null_mut(),
+                )
+            };
+            // SAFETY: opened above and closed once here.
+            unsafe { CloseHandle(handle) };
+            if ok == 0 || count == 0 {
+                return None;
+            }
+            decode(&buffer[..count as usize])
+        }
+
+        /// A DualShock 4 input report as a pad reading. Bluetooth reports
+        /// carry two vendor bytes (`C0 00`) before the standard layout; USB
+        /// reports do not.
+        pub(super) fn decode(report: &[u8]) -> Option<PadState> {
+            let mut body = report.get(1..)?;
+            match report[0] {
+                0x01 => {}
+                0x11 => {
+                    if body.starts_with(&[0xC0, 0x00]) {
+                        body = report.get(3..)?;
+                    }
+                }
+                _ => return None,
+            }
+            if body.len() < 6 {
+                return None;
+            }
+            let stick = |value: u8| {
+                let value = ((f32::from(value) - 128.0) / 127.0).clamp(-1.0, 1.0);
+                if value.abs() < DEADZONE { 0.0 } else { value }
+            };
+            let trigger = |value: u8| {
+                if value <= TRIGGER_DEADZONE {
+                    0.0
+                } else {
+                    f32::from(value) / 255.0
+                }
+            };
+
+            let low = body[4];
+            let high = body[5];
+            let mut buttons = 0;
+            // Square, cross, circle, triangle.
+            if low & 0x10 != 0 {
+                buttons |= X;
+            }
+            if low & 0x20 != 0 {
+                buttons |= A;
+            }
+            if low & 0x40 != 0 {
+                buttons |= B;
+            }
+            if low & 0x80 != 0 {
+                buttons |= Y;
+            }
+            // L1, R1, share, options, L3, R3.
+            if high & 0x01 != 0 {
+                buttons |= LEFT_SHOULDER;
+            }
+            if high & 0x02 != 0 {
+                buttons |= RIGHT_SHOULDER;
+            }
+            if high & 0x10 != 0 {
+                buttons |= VIEW;
+            }
+            if high & 0x20 != 0 {
+                buttons |= MENU;
+            }
+            if high & 0x40 != 0 {
+                buttons |= LEFT_STICK;
+            }
+            if high & 0x80 != 0 {
+                buttons |= RIGHT_STICK;
+            }
+            // The low nibble is the hat: up, clockwise, and 8 when released.
+            buttons |= match low & 0x0F {
+                0 => UP,
+                1 => UP | RIGHT,
+                2 => RIGHT,
+                3 => DOWN | RIGHT,
+                4 => DOWN,
+                5 => DOWN | LEFT,
+                6 => LEFT,
+                7 => UP | LEFT,
+                _ => 0,
+            };
+
+            // The full report has analog triggers; the short one only the
+            // digital bits.
+            let (left_trigger, right_trigger) = if report[0] == 0x11 && body.len() > 8 {
+                (trigger(body[7]), trigger(body[8]))
+            } else {
+                (
+                    if high & 0x04 != 0 { 1.0 } else { 0.0 },
+                    if high & 0x08 != 0 { 1.0 } else { 0.0 },
+                )
+            };
+            Some(PadState {
+                buttons,
+                left_trigger,
+                right_trigger,
+                left_x: stick(body[0]),
+                // The pad reports down as a larger value; the reading wants
+                // up positive.
+                left_y: -stick(body[1]),
+                right_x: stick(body[2]),
+                right_y: -stick(body[3]),
+            })
+        }
+    }
+
     pub(super) struct Host {
         empty_until: [Option<Instant>; PADS],
+        gamepads: Vec<Gamepad>,
+        scanned: Option<Instant>,
+        ds4: ds4::Ds4,
+    }
+
+    impl Default for Host {
+        fn default() -> Self {
+            Self {
+                empty_until: [None; PADS],
+                gamepads: Vec::new(),
+                scanned: None,
+                ds4: ds4::Ds4::default(),
+            }
+        }
+    }
+
+    impl Host {
+        fn scan_gamepads(&mut self) {
+            self.scanned = Some(Instant::now());
+            self.gamepads.clear();
+            match Gamepad::Gamepads() {
+                Ok(list) => self.gamepads.extend(&list),
+                Err(error) => tracing::debug!(?error, "native gamepads"),
+            }
+        }
     }
 
     impl Source for Host {
+        fn initialize(&mut self) {
+            // SAFETY: a plain apartment initialization on the poll thread.
+            unsafe {
+                let _ = RoInitialize(RO_INIT_MULTITHREADED);
+            }
+            self.scan_gamepads();
+            self.ds4.start();
+        }
+
+        fn pads(&mut self) -> [Option<PadState>; PADS] {
+            let mut pads: [Option<PadState>; PADS] = std::array::from_fn(|slot| self.pad(slot));
+            // XInput first: an Xbox pad and a remapper's copy of it are one
+            // pad, and adding the native view would make it two.
+            if pads.iter().any(Option::is_some) {
+                return pads;
+            }
+            if self.scanned.is_none_or(|at| at.elapsed() >= GAMEPAD_SCAN) {
+                self.scan_gamepads();
+            }
+            for gamepad in &self.gamepads {
+                let Ok(reading) = gamepad.GetCurrentReading() else {
+                    continue;
+                };
+                let state = convert_gamepad(&reading);
+                if let Some(slot) = pads.iter().position(Option::is_none) {
+                    pads[slot] = Some(state);
+                }
+            }
+            // A DualShock 4 over Bluetooth is neither of the above.
+            if pads.iter().all(Option::is_none) {
+                if let Some(state) = self.ds4.state() {
+                    pads[0] = Some(state);
+                }
+            }
+            pads
+        }
+
         fn pad(&mut self, slot: usize) -> Option<PadState> {
             if self.empty_until[slot].is_some_and(|until| Instant::now() < until) {
                 return None;
@@ -1383,6 +1865,96 @@ mod host {
             ),
             (1.0, -1.0, 1.0, 0.0)
         );
+    }
+
+    #[test]
+    fn rest_values_do_not_drift_the_camera() {
+        let pad = XINPUT_GAMEPAD {
+            bLeftTrigger: 2,
+            bRightTrigger: 1,
+            sThumbRX: 900,
+            sThumbRY: -1200,
+            ..Default::default()
+        };
+        let state = convert(&pad);
+        assert_eq!(
+            (
+                state.left_trigger,
+                state.right_trigger,
+                state.right_x,
+                state.right_y
+            ),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn native_pad_buttons_and_rest_are_read() {
+        let reading = GamepadReading {
+            Timestamp: 0,
+            Buttons: windows::Gaming::Input::GamepadButtons(A | RIGHT_SHOULDER),
+            LeftTrigger: 0.0,
+            RightTrigger: 0.0,
+            LeftThumbstickX: 0.0,
+            LeftThumbstickY: 0.0,
+            RightThumbstickX: 0.01,
+            RightThumbstickY: -0.02,
+        };
+        let state = convert_gamepad(&reading);
+        assert_eq!(state.buttons, A | RIGHT_SHOULDER);
+        assert_eq!((state.right_x, state.right_y), (0.0, 0.0));
+    }
+
+    #[test]
+    fn bluetooth_dual_shock_report_is_read() {
+        // Two vendor bytes, then the standard DualShock 4 layout: sticks
+        // near centre, hat released, nothing pressed.
+        let mut report = [0u8; 78];
+        report[..12].copy_from_slice(&[
+            0x11, 0xC0, 0x00, 0x8F, 0x84, 0x84, 0x7D, 0x08, 0x00, 0x60, 0x00, 0x00,
+        ]);
+        let state = ds4::decode(&report).expect("a reading");
+        assert_eq!(state.buttons, 0);
+        assert_eq!(
+            (state.left_x, state.left_y, state.right_x, state.right_y),
+            (0.0, 0.0, 0.0, 0.0)
+        );
+        assert_eq!((state.left_trigger, state.right_trigger), (0.0, 0.0));
+    }
+
+    #[test]
+    fn dual_shock_buttons_and_triggers_are_mapped() {
+        let mut report = [0u8; 78];
+        // Hat down-left, cross and triangle; L1, R1, share and options; both
+        // triggers pulled.
+        report[..12].copy_from_slice(&[
+            0x11, 0xC0, 0x00, 0xFF, 0x00, 0xFF, 0xFF, 0xA5, 0x3F, 0x00, 0xFF, 0x80,
+        ]);
+        let state = ds4::decode(&report).expect("a reading");
+        assert_eq!(
+            state.buttons,
+            DOWN | LEFT | A | Y | LEFT_SHOULDER | RIGHT_SHOULDER | VIEW | MENU
+        );
+        assert_eq!((state.left_trigger, state.right_trigger), (1.0, 128.0 / 255.0));
+        // Left stick hard up-right, right stick hard down-right.
+        assert_eq!((state.left_x, state.left_y), (1.0, 1.0));
+        assert_eq!((state.right_x, state.right_y), (1.0, -1.0));
+    }
+
+    #[test]
+    fn short_dual_shock_report_has_digital_triggers() {
+        let report = [0x01, 0x80, 0x80, 0x80, 0x80, 0x08, 0x0C, 0x00, 0x00];
+        let state = ds4::decode(&report).expect("a reading");
+        assert_eq!(state.buttons, 0);
+        assert_eq!((state.left_trigger, state.right_trigger), (1.0, 1.0));
+    }
+
+    #[test]
+    #[ignore = "needs a DualShock 4 attached"]
+    fn a_dual_shock_is_readable() {
+        let state = ds4::sample().expect("a DualShock 4");
+        assert!(state.left_x.abs() <= 1.0);
+        assert!(state.right_y.abs() <= 1.0);
     }
 }
 
