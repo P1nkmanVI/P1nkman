@@ -70,13 +70,40 @@ const MOST: u64 = 512 << 20;
 
 /// `VICTORY_PORT_CONSTANTS`: `1` turns renderer port #1 on (title buffers
 /// and windows of title memory in the title's 32-bit graphics memory, view
-/// memory that is one stretch of a section, used in place); unset or
+/// memory that is one stretch of a section, used in place); `2` also tries
+/// every other stretch of section-backed title memory (the graphics heap
+/// above 4 GiB), up to `VICTORY_PORT_MB` opened in all (2048); unset or
 /// anything else: off, everything as before.
-pub(crate) fn on() -> bool {
-    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    // Read once, here: the switch of renderer port #1.
-    *ON.get_or_init(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"))
+fn level() -> u8 {
+    static LEVEL: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
+    *LEVEL.get_or_init(|| match std::env::var("VICTORY_PORT_CONSTANTS").ok().as_deref().map(str::trim) {
+        Some("1") => 1,
+        Some("2") => 2,
+        _ => 0,
+    })
 }
+
+pub(crate) fn on() -> bool {
+    level() >= 1
+}
+
+/// The most title memory opened in place in all, in bytes
+/// (`VICTORY_PORT_MB`, 2048): a heap opened on a view locks its pages into
+/// the PC's memory while anything names it.
+fn most_all() -> u64 {
+    static MOST: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
+    *MOST.get_or_init(|| {
+        std::env::var("VICTORY_PORT_MB")
+            .ok()
+            .and_then(|v| v.trim().parse::<u64>().ok())
+            .unwrap_or(2048)
+            << 20
+    })
+}
+
+/// Bytes opened in place since the start (never given back: a placed
+/// buffer keeps its heap alive past its region's entry).
+static PORTED: AtomicU64 = AtomicU64::new(0);
 
 /// A stretch of title memory opened as a heap through a view of ours.
 struct Region {
@@ -102,10 +129,13 @@ static BOUNDS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// touch it, their bytes.
 static STATS: [AtomicU64; 13] = [const { AtomicU64::new(0) }; 13];
 
-/// Whether `[at, at + len)` may be ported: in the title's 32-bit graphics
-/// memory.
+/// Whether `[at, at + len)` may be ported: in the title's graphics memory.
+/// Level 1 only below 4 GiB (the 32-bit heap); level 2 anywhere.
 pub(crate) fn wanted(at: u64, len: u64) -> bool {
-    on() && at.checked_add(len).is_some_and(|end| end <= LOW && len > 0)
+    on()
+        && len > 0
+        && at.checked_add(len).is_some()
+        && (level() >= 2 || at.checked_add(len).is_some_and(|end| end <= LOW))
 }
 
 /// Title memory `[start, start + len)` in place, if [`wanted`] and the
@@ -174,10 +204,13 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
         return Err((3, format!("not one stretch of a section: {:?}", cover(at as usize, (end - at) as usize))));
     };
     // The whole stretch, kept to what may be ported: the next buffer in it
-    // finds the region made.
+    // finds the region made. Level 1 stops at 4 GiB; level 2 does not.
     let (mut first, mut bytes, mut offset) = (first as u64, bytes as u64, offset);
-    if first < LOW && first + bytes > LOW {
+    if level() < 2 && first < LOW && first + bytes > LOW {
         bytes = LOW.saturating_sub(first);
+    }
+    if PORTED.load(Ordering::Relaxed).saturating_add(bytes) > most_all() {
+        return Err((8, format!("{bytes:#x} bytes would pass VICTORY_PORT_MB")));
     }
     if bytes > MOST {
         // Only what was asked for.
@@ -206,6 +239,7 @@ fn open_region(device: &ID3D12Device, at: u64, end: u64) -> Result<Region, (usiz
     }
     match crate::inplace::open(device, crate::inplace::From::Part(view, bytes as usize)) {
         Ok(heap) => {
+            PORTED.fetch_add(bytes, Ordering::Relaxed);
             tracing::info!(
                 start = format_args!("{first:#x}"),
                 bytes,
@@ -294,7 +328,7 @@ pub(crate) fn log(frames: f64) {
     tracing::info!(
         "renderer port 1 (VICTORY_PORT_CONSTANTS=1): {} regions of the title's graphics memory in place ({} MB), {} title buffers and windows placed in them \
          (no host copy, nothing sent up or fetched back for them); per frame on the CPU: {:.0} fills read out of them ({:.1} KB), {:.1} buffer copies \
-         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer; {} regions \
+         touching them ({:.1} KB); since the start refused: {} not one stretch of a section, {} not committed, {} by the host, {} no buffer, {} over VICTORY_PORT_MB; {} regions \
          forgotten (other pages mapped there)",
         s[0],
         s[1] >> 20,
@@ -307,6 +341,7 @@ pub(crate) fn log(frames: f64) {
         s[4],
         s[5],
         s[6],
+        s[8],
         s[7],
     );
 }
