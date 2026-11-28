@@ -822,7 +822,7 @@ pub(crate) fn fail(what: std::fmt::Arguments) -> ! {
 static HOST: OnceLock<Option<Host>> = OnceLock::new();
 
 /// The host GPU if it is made already.
-#[cfg(feature = "diagnostics")]
+#[cfg(any(windows, feature = "diagnostics"))]
 pub(crate) fn made_host() -> Option<&'static Host> {
     HOST.get()?.as_ref()
 }
@@ -2429,6 +2429,10 @@ struct Deferred {
     /// descriptor heaps): the title may release its objects before it
     /// submits the list.
     kept: Vec<windows::core::IUnknown>,
+    /// What a host library's commands in the list use (a DLSS feature):
+    /// [`HostList::keep_shared`].
+    shared: Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>,
+    frame_preparation: Vec<crate::framegen::Preparation>,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -2492,6 +2496,17 @@ impl Drop for Deferred {
         give_chunks(std::mem::take(&mut self.plane_uploads));
         ALIVE[6].fetch_sub(self.uploads.len() as u64, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
+    }
+}
+
+/// Mark preparations only once their lists reached the graphics queue.
+fn mark_frame_preparations(runs: &[&HostList]) {
+    if crate::framegen::requested() {
+        for run in runs {
+            for preparation in &run.deferred().frame_preparation {
+                preparation.submitted();
+            }
+        }
     }
 }
 
@@ -6641,6 +6656,7 @@ impl Host {
             if let Err(e) = signalled {
                 fail(format_args!("a submission sent ahead could not be followed by a signal ({e})"));
             }
+            mark_frame_preparations(runs);
             #[cfg(feature = "diagnostics")]
             split.part(5);
             let back = crate::picked::with(declared, &picked.written);
@@ -6730,6 +6746,7 @@ impl Host {
             let _ = (i, started);
         }
         let _ = &firsts;
+        mark_frame_preparations(runs);
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
         let gpu = prepared.elapsed();
@@ -7638,6 +7655,8 @@ impl HostList {
             if !(deferred.copies.is_empty()
                 && deferred.uploads.is_empty()
                 && deferred.kept.is_empty()
+                && deferred.shared.is_empty()
+                && deferred.frame_preparation.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8129,6 +8148,30 @@ impl HostList {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
             self.deferred().kept.push(object);
         }
+    }
+
+    /// Holds a reference to `object` until the list is reset, which is
+    /// after its last submission has run.
+    pub(crate) fn keep_shared(&self, object: std::sync::Arc<dyn std::any::Any + Send + Sync>) {
+        self.deferred().shared.push(object);
+    }
+
+    pub(crate) fn keep_frame_preparation(&self, preparation: crate::framegen::Preparation) {
+        self.deferred().frame_preparation.push(preparation);
+    }
+
+    /// The backing's identity and the last state this list recorded for it.
+    pub(crate) fn texture_binding(
+        &self,
+        copy: &std::sync::Arc<crate::resource::HostTexture>,
+    ) -> (usize, Option<u32>) {
+        let state = self
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(std::sync::Arc::as_ptr(copy) as usize))
+            .map(|(_, last, _)| *last);
+        (copy.texture.as_raw() as usize, state)
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -10081,6 +10124,22 @@ fn composes(format: DXGI_FORMAT) -> bool {
     plane_pass().is_some() && compose_pipeline(format).is_some()
 }
 
+/// The format the frame-generation proxy's swap chain is made in: on a
+/// Series S a viewable source goes in as R8G8B8A8 (the proxy's UI alpha
+/// path stays in one SDR format as the title changes between UI and movie
+/// frames); anything else as the plain format.
+fn framegen_format(desc: &D3D12_RESOURCE_DESC, format: DXGI_FORMAT) -> DXGI_FORMAT {
+    let viewable = desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && desc.DepthOrArraySize == 1
+        && desc.SampleDesc.Count == 1
+        && !desc.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE);
+    if crate::console::current() == crate::console::Console::SeriesS && viewable {
+        DXGI_FORMAT_R8G8B8A8_UNORM
+    } else {
+        format
+    }
+}
+
 /// Whether a format is one of the typeless ones a present plane comes in
 /// (those [`swap_format`] knows).
 fn typeless(format: DXGI_FORMAT) -> bool {
@@ -10089,6 +10148,7 @@ fn typeless(format: DXGI_FORMAT) -> bool {
 
 struct Presenter {
     swap_chain: IDXGISwapChain3,
+    framegen: bool,
     width: u32,
     height: u32,
     format: DXGI_FORMAT,
@@ -10099,8 +10159,62 @@ struct Presenter {
     ahead: Vec<(HostList, u64)>,
     hwnd: HWND,
     meter: Meter,
+    /// With frame generation and several planes: the interface's own image
+    /// for the proxy ([`UiFrames`]).
+    game_ui: Option<UiFrames>,
+    ui_slot: usize,
     #[cfg(feature = "diagnostics")]
     panel: panel::Panel,
+}
+
+/// Two images allow the proxy to read the previous UI asynchronously while
+/// the current Present records another. Present waits for the previous UI
+/// composition before returning, so its image can be reused next time.
+struct UiFrames {
+    size: (u32, u32),
+    images: [ID3D12Resource; 2],
+}
+
+impl UiFrames {
+    fn new(host: &Host, size: (u32, u32)) -> Option<Self> {
+        let create = || {
+            let mut texture = None;
+            // SAFETY: a default-heap RGBA render target for one UI image.
+            unsafe {
+                host.device.CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES {
+                        Type: D3D12_HEAP_TYPE_DEFAULT,
+                        ..Default::default()
+                    },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: u64::from(size.0),
+                        Height: size.1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC {
+                            Count: 1,
+                            Quality: 0,
+                        },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                        | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                    None,
+                    &mut texture,
+                )
+                .ok()?;
+            }
+            texture
+        };
+        Some(Self {
+            size,
+            images: [create()?, create()?],
+        })
+    }
 }
 
 /// The frame rate, shown in the window's caption every second and logged
@@ -10110,6 +10224,7 @@ struct Meter {
     frames: u32,
     last_frame: std::time::Duration,
     worst_ms: f64,
+    last_present: windows::core::HRESULT,
     #[cfg(feature = "diagnostics")]
     copy_stats_frames: u64,
     drawn: u64,
@@ -10124,11 +10239,26 @@ impl Meter {
             frames: 0,
             last_frame: std::time::Duration::ZERO,
             worst_ms: 0.0,
+            last_present: windows::core::HRESULT(0),
             #[cfg(feature = "diagnostics")]
             copy_stats_frames: 0,
             drawn: crate::draw::drawn(),
             logged: now,
         }
+    }
+
+    /// Counts a presented frame; false when the swap chain refused it.
+    fn record_present(&mut self, hwnd: HWND, status: windows::core::HRESULT) -> bool {
+        use windows::Win32::Foundation::S_OK;
+        if status != S_OK && status != self.last_present {
+            tracing::warn!(?status, "swap chain did not present the frame");
+        }
+        self.last_present = status;
+        if status != S_OK {
+            return false;
+        }
+        self.frame(hwnd);
+        true
     }
 
     /// Whether the next frame counted makes the frame-rate line.
@@ -10474,7 +10604,13 @@ impl Host {
     /// Shows `texture`, which is in `state` (a host state) and stays in it,
     /// as frame `frame` (saved if captures are on). `None` if nothing was
     /// shown; else, in diagnostics builds, whether the frame was black.
-    pub(crate) fn present(&self, texture: &ID3D12Resource, state: u32, frame: u64) -> Option<bool> {
+    pub(crate) fn present(
+        &self,
+        texture: &ID3D12Resource,
+        state: u32,
+        frame: u64,
+        token: Option<u64>,
+    ) -> Option<bool> {
         slow_frame(frame);
         // SAFETY: a live resource.
         let desc = unsafe { texture.GetDesc() };
@@ -10482,9 +10618,11 @@ impl Host {
             tracing::warn!(format = desc.Format.0, "cannot present this format");
             return None;
         };
+        let fg_format = framegen_format(&desc, format);
         let (width, height) = (desc.Width as u32, desc.Height);
+        let state_u32 = state;
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        let p = self.ready_presenter(&mut presenter, width, height, format, frame)?;
+        let p = self.ready_presenter(&mut presenter, width, height, format, fg_format, frame)?;
         let state = D3D12_RESOURCE_STATES(state as i32);
         // SAFETY: our swap chain, list and a live source texture.
         unsafe {
@@ -10570,12 +10708,34 @@ impl Host {
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
             let mut showing = crate::timeline::span("the host's Present");
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
+            let status = if p.framegen {
+                // No separate interface plane on this path: the proxy is
+                // told there is none and generates over the whole frame.
+                if !crate::framegen::set_ui(None) {
+                    // The proxy still owns an older UI. Finish this list
+                    // before retiring the presenter, then present plainly.
+                    drop(back);
+                    settle_now(WHY_SYNC);
+                    if !crate::framegen::release_swap_chain(|| drop(presenter.take())) {
+                        return None;
+                    }
+                    drop(presenter);
+                    return self.present(texture, state_u32, frame, token);
+                }
+                crate::framegen::present(&p.swap_chain, frame, token, true)
+            } else {
+                p.swap_chain.Present(0, DXGI_PRESENT(0))
+            };
             showing.next("the frame meter");
             #[cfg(feature = "diagnostics")]
-            p.panel.frame(p.meter.line_due());
-            p.meter.frame(p.hwnd);
+            if status == windows::Win32::Foundation::S_OK {
+                p.panel.frame(p.meter.line_due());
+            }
+            let presented = p.meter.record_present(p.hwnd, status);
             showing.end();
+            if !presented {
+                return None;
+            }
             #[cfg(feature = "diagnostics")]
             return Some(probe.is_some_and(|b| crate::capture::black(&b)));
             #[cfg(not(feature = "diagnostics"))]
@@ -10591,10 +10751,11 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        fg_format: DXGI_FORMAT,
         frame: u64,
     ) -> Option<&'a mut Presenter> {
         if presenter.is_none() {
-            *presenter = match self.presenter(width, height, format) {
+            *presenter = match self.presenter(width, height, format, fg_format, frame) {
                 Ok(p) => Some(p),
                 Err(e) => {
                     tracing::warn!(error = %e, "no swap chain");
@@ -10602,34 +10763,76 @@ impl Host {
                 }
             };
         }
-        let p = presenter.as_mut()?;
-        if (p.width, p.height, p.format) != (width, height, format) {
-            // Presents sent ahead hold back buffers until they have run.
-            settle_now(WHY_SYNC);
-            // SAFETY: no back buffer is held; every submission was waited for.
-            let resized = unsafe {
-                p.swap_chain
-                    .ResizeBuffers(BUFFERS, width, height, format, DXGI_SWAP_CHAIN_FLAG(0))
-            };
-            match resized {
-                Ok(()) => {
-                    (p.width, p.height, p.format) = (width, height, format);
-                    tracing::info!(
-                        width,
-                        height,
-                        format = format.0,
-                        frame,
-                        "the swap chain's buffers were made again for another size or format"
-                    );
-                    self.log_video_memory("right after the swap chain's buffers were made again");
+        // The resize, in a scope so the presenter can be replaced when the
+        // proxy's chain fails it.
+        enum Resize {
+            Done,
+            Failed { framegen: bool },
+        }
+        let resized = {
+            let p = presenter.as_mut()?;
+            let want = if p.framegen { fg_format } else { format };
+            if (p.width, p.height, p.format) != (width, height, want) {
+                // Presents sent ahead hold back buffers until they have run.
+                settle_now(WHY_SYNC);
+                let resize_buffers = || {
+                    // SAFETY: no back buffer is held; every submission was waited for.
+                    unsafe {
+                        p.swap_chain
+                            .ResizeBuffers(BUFFERS, width, height, want, DXGI_SWAP_CHAIN_FLAG(0))
+                    }
+                };
+                match if p.framegen {
+                    crate::framegen::resize(frame, width, height, want.0, resize_buffers)
+                } else {
+                    resize_buffers()
+                } {
+                    Ok(()) => {
+                        p.game_ui = None;
+                        (p.width, p.height, p.format) = (width, height, want);
+                        tracing::info!(
+                            width,
+                            height,
+                            format = want.0,
+                            frame,
+                            "the swap chain's buffers were made again for another size or format"
+                        );
+                        self.log_video_memory("right after the swap chain's buffers were made again");
+                        Resize::Done
+                    }
+                    Err(e) => {
+                        tracing::warn!(error = %e, width, height, "swap chain not resized");
+                        Resize::Failed {
+                            framegen: p.framegen,
+                        }
+                    }
                 }
-                Err(e) => {
-                    tracing::warn!(error = %e, width, height, "swap chain not resized");
+            } else {
+                Resize::Done
+            }
+        };
+        match resized {
+            Resize::Done => presenter.as_mut(),
+            Resize::Failed { framegen: false } => None,
+            Resize::Failed { framegen: true } => {
+                // The optional proxy should not prevent DXGI from
+                // presenting after a failed resize: release it and make a
+                // plain chain at the wanted size.
+                if !crate::framegen::release_swap_chain(|| {
+                    *presenter = None;
+                }) {
                     return None;
                 }
+                *presenter = match self.presenter(width, height, format, fg_format, frame) {
+                    Ok(np) => Some(np),
+                    Err(e) => {
+                        tracing::warn!(error = %e, "no swap chain after the proxy was released");
+                        return None;
+                    }
+                };
+                presenter.as_mut()
             }
         }
-        Some(p)
     }
 
     /// Shows `planes`, bottom first, each in its host state and staying in
@@ -10643,10 +10846,10 @@ impl Host {
     ///
     /// shortcut: a composed frame is not sent ahead, is not read for the
     /// look at black frames, and has no panel drawn over it.
-    pub(crate) fn present_planes(&self, planes: &[Shown], frame: u64) -> Option<bool> {
+    pub(crate) fn present_planes(&self, planes: &[Shown], frame: u64, token: Option<u64>) -> Option<bool> {
         let &(first, first_state, _) = planes.first()?;
         if planes.len() == 1 {
-            return self.present(first, first_state, frame);
+            return self.present(first, first_state, frame, token);
         }
         // SAFETY: live resources.
         let descs: Vec<D3D12_RESOURCE_DESC> = planes.iter().map(|(t, ..)| unsafe { t.GetDesc() }).collect();
@@ -10654,10 +10857,12 @@ impl Host {
         let (width, height) = (largest.Width as u32, largest.Height);
         let format = swap_format(descs[0].Format);
         let Some(format) = format.filter(|f| composes(*f)) else {
-            return self.present(first, first_state, frame);
+            return self.present(first, first_state, frame, token);
         };
+        let fg_format = framegen_format(&descs[0], format);
         let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
-        let p = self.ready_presenter(&mut presenter, width, height, format, frame)?;
+        let p = self.ready_presenter(&mut presenter, width, height, format, fg_format, frame)?;
+        let format = if p.framegen { fg_format } else { format };
         let read = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
         // Each plane to the pixel shader and back (none when it is there already).
         let moves = |to_read: bool| -> Vec<D3D12_RESOURCE_BARRIER> {
@@ -10701,10 +10906,41 @@ impl Host {
             };
             copy.reset();
             let list = &copy.list;
+            // With the frame-generation proxy and several planes, the top
+            // one (the interface) goes to its own image for the proxy; the
+            // rest compose into the back buffer as before.
+            const UI_READ: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+            );
+            let game_ui = if p.framegen && planes.len() > 1 && !read_now {
+                if p.game_ui.as_ref().is_none_or(|ui| ui.size != (width, height)) {
+                    p.game_ui = UiFrames::new(self, (width, height));
+                }
+                p.game_ui
+                    .as_ref()
+                    .map(|ui| ui.images[p.ui_slot].clone())
+                    .filter(|ui| crate::framegen::set_ui(Some(ui)))
+            } else {
+                None
+            };
             let mut before = moves(true);
             before.push(transition(&back, D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET));
+            if let Some(ui) = &game_ui {
+                before.push(transition(ui, UI_READ, D3D12_RESOURCE_STATE_RENDER_TARGET));
+            }
             list.ResourceBarrier(&before);
-            record_compose(list, &back, (width, height, format), planes);
+            let (world, ui_planes) = if game_ui.is_some() {
+                planes.split_at(planes.len() - 1)
+            } else {
+                (planes, &[][..])
+            };
+            record_compose(list, &back, (width, height, format), world);
+            if let Some(ui) = &game_ui {
+                let target = self.rtv(Some(ui), None);
+                list.ClearRenderTargetView(target, &[0.0, 0.0, 0.0, 0.0], None);
+                record_compose(list, ui, (width, height, DXGI_FORMAT_R8G8B8A8_UNORM), ui_planes);
+            }
             #[cfg(feature = "diagnostics")]
             let capture = crate::capture::wanted(frame).then(|| {
                 list.ResourceBarrier(&[transition(
@@ -10722,6 +10958,9 @@ impl Host {
             });
             let mut after = moves(false);
             after.push(transition(&back, D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_PRESENT));
+            if let Some(ui) = &game_ui {
+                after.push(transition(ui, D3D12_RESOURCE_STATE_RENDER_TARGET, UI_READ));
+            }
             list.ResourceBarrier(&after);
             copy.close();
             match slot {
@@ -10735,8 +10974,30 @@ impl Host {
             if let Some(Some((buffer, footprint))) = capture {
                 crate::capture::save_read_back(frame, &buffer, &footprint);
             }
-            let _ = p.swap_chain.Present(0, DXGI_PRESENT(0));
-            p.meter.frame(p.hwnd);
+            let status = if p.framegen {
+                if game_ui.is_none() && !crate::framegen::set_ui(None) {
+                    // The proxy still owns an older UI. Finish this list
+                    // before retiring the presenter, then present plainly.
+                    settle_now(WHY_SYNC);
+                    if !crate::framegen::release_swap_chain(|| drop(presenter.take())) {
+                        return None;
+                    }
+                    drop(presenter);
+                    return self.present_planes(planes, frame, token);
+                }
+                let generation = game_ui.is_some();
+                let status = crate::framegen::present(&p.swap_chain, frame, token, generation);
+                if game_ui.is_some() {
+                    p.ui_slot ^= 1;
+                }
+                status
+            } else {
+                p.swap_chain.Present(0, DXGI_PRESENT(0))
+            };
+            let presented = p.meter.record_present(p.hwnd, status);
+            if !presented {
+                return None;
+            }
         }
         Some(false)
     }
@@ -10746,6 +11007,8 @@ impl Host {
         width: u32,
         height: u32,
         format: DXGI_FORMAT,
+        fg_format: DXGI_FORMAT,
+        frame: u64,
     ) -> windows::core::Result<Presenter> {
         let hwnd = match title_window() {
             Some(hwnd) => hwnd,
@@ -10754,6 +11017,9 @@ impl Host {
         self.log_video_memory("right before the swap chain is made");
         // SAFETY: plain object creation for our window.
         unsafe {
+            // Finish fallible list creation before ownership crosses into AMD.
+            let copy = self.new_list()?;
+            copy.close();
             let factory: IDXGIFactory2 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0))?;
             let desc = DXGI_SWAP_CHAIN_DESC1 {
                 Width: width,
@@ -10768,25 +11034,46 @@ impl Host {
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 ..Default::default()
             };
-            let swap_chain = factory
-                .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
-                .cast::<IDXGISwapChain3>()?;
-            let copy = self.new_list()?;
-            copy.close();
+            let fg_desc = DXGI_SWAP_CHAIN_DESC1 {
+                Format: fg_format,
+                ..desc
+            };
+            let generated = crate::framegen::requested()
+                .then(|| {
+                    crate::framegen::swap_chain(hwnd, &fg_desc, &factory, &self.queue, &self.device, frame)
+                })
+                .flatten();
+            let framegen = generated.is_some();
+            let swap_chain = match generated {
+                Some(swap_chain) => swap_chain,
+                None => factory
+                    .CreateSwapChainForHwnd(&self.queue, hwnd, &desc, None, None)?
+                    .cast::<IDXGISwapChain3>()?,
+            };
             tracing::info!(width, height, format = format.0, "presenting to a window");
             self.log_video_memory("right after the swap chain is made");
             Ok(Presenter {
                 swap_chain,
+                framegen,
                 width,
                 height,
-                format,
+                format: if framegen { fg_format } else { format },
                 copy,
                 ahead: Vec::new(),
                 hwnd,
                 meter: Meter::new(),
+                game_ui: None,
+                ui_slot: 0,
                 #[cfg(feature = "diagnostics")]
                 panel: panel::Panel::new(),
             })
+        }
+    }
+
+    pub(crate) fn release_framegen_presenter(&self) {
+        let mut presenter = self.presenter.lock().unwrap_or_else(|e| e.into_inner());
+        if presenter.as_ref().is_some_and(|p| p.framegen) {
+            crate::framegen::release_swap_chain(|| drop(presenter.take()));
         }
     }
 }

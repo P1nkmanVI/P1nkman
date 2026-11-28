@@ -7,6 +7,19 @@
 # Your own dump of the title.     env: VICTORY_GAME_DIR
 game_dir = 'D:\victory-data\game'
 
+# PC FidelityFX frame generation for `play.ps1 -FrameGen`: the SDK 2.4.0
+# Kits/FidelityFX/signedbin folder with amd_fidelityfx_loader_dx12.dll and
+# amd_fidelityfx_framegeneration_dx12.dll (GPUOpen).   env: VICTORY_FFX_FG_DIR
+# ffx_fg_dir = 'D:\victory-data\fidelityfx-2.4.0\signedbin'
+
+# Folder containing the PC FidelityFX upscaler for the optional FSR profile.
+#   env: VICTORY_FIDELITYFX_DIR
+# fidelityfx_dir = 'D:\victory-data\fidelityfx-2.4.0\signedbin'
+
+# Folder containing NVIDIA's nvngx_dlss.dll for the optional DLSS profile.
+#   env: VICTORY_DLSS_DIR
+# dlss_dir = 'D:\victory-data\dlss-310.9.16'
+
 # Derived data. Default: %LOCALAPPDATA%\victory\cache.   env: VICTORY_CACHE_DIR
 # cache_dir = 'D:\victory-data\cache'
 

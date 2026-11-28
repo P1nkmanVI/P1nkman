@@ -4,6 +4,9 @@
 # -Safe         without the newer, faster ways (the first thing to try when something is wrong)
 # -RayTracing   the title's own ray-traced indirect light: lit interiors, about a third slower
 #               (its shaders are another translation: run `victory shaders` without VICTORY_RT_MISS)
+# -FrameGen     AMD FSR frame generation 2x (series-s only): needs the SDK 2.4 signedbin folder in
+#               victory.toml [paths].ffx_fg_dir or VICTORY_FFX_FG_DIR (amd_fidelityfx_loader_dx12.dll
+#               and amd_fidelityfx_framegeneration_dx12.dll from GPUOpen)
 # -Build        target\release (what the README's benchmark is of) or target\diag (the default)
 # -Console      series-s (the default: the profile for 8 GB cards) or series-x
 # -More         other settings, or other values for these: -More @{VICTORY_THIN='0'}
@@ -12,6 +15,7 @@ param(
     [Parameter(Mandatory)][string]$Exe,
     [switch]$Safe,
     [switch]$RayTracing,
+    [switch]$FrameGen,
     [ValidateSet('diag', 'release')][string]$Build = 'diag',
     [ValidateSet('series-s', 'series-x')][string]$Console = 'series-s',
     [hashtable]$More = @{}
@@ -51,6 +55,10 @@ if ($Safe) {
 # Every ray test answers "nothing hit", unless the title's own ray tracing is asked for. The shader
 # cache is keyed on this one: `victory shaders` has to run with the same value.
 if ($RayTracing) { $settings.VICTORY_BVH_BUILDER = '1' } else { $settings.VICTORY_RT_MISS = '1' }
+if ($FrameGen) {
+    if ($Console -ne 'series-s') { Write-Host "-FrameGen requires -Console series-s."; return }
+    $settings.VICTORY_FRAMEGEN = '1'
+}
 foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 
 $victory = Join-Path $PSScriptRoot "..\target\$Build\P1nkman.exe"

@@ -442,6 +442,15 @@ pub(crate) fn before_sync() {
     }
 }
 
+/// On the upscaler's thread, wait for any prior Present to consume its
+/// frame-generation buffers. A blocked title queue can still make progress.
+#[cfg(windows)]
+pub(crate) fn wait_before_framegen() {
+    if behind::on() {
+        behind::wait_before_framegen();
+    }
+}
+
 /// Whether submissions go into the line of a thread of ours ([`behind`]).
 #[cfg(windows)]
 pub(crate) fn line_on() -> bool {
@@ -566,6 +575,12 @@ extern "system" fn release(this: This) -> u32 {
 /// Runs the lists' host lists and waits for them (decision 0007). A queue
 /// that waits for a fence keeps them until the fence is reached.
 extern "system" fn execute(this: This, count: u32, lists: *const This) {
+    execute_with_token(this, count, lists, None);
+}
+
+fn execute_with_token(this: This, count: u32, lists: *const This, token: Option<u64>) {
+    #[cfg(not(windows))]
+    let _ = token;
     if lists.is_null() {
         return;
     }
@@ -578,6 +593,11 @@ extern "system" fn execute(this: This, count: u32, lists: *const This) {
     if let Some(host) = crate::host::host() {
         // SAFETY: the title passes `count` lists.
         let lists = unsafe { std::slice::from_raw_parts(lists, count as usize) };
+        if let Some(token) = token
+            && crate::framegen::requested()
+        {
+            crate::framegen::bind_submission(lists, token);
+        }
         if behind::on() && !this.is_null() {
             behind::submit(this, lists);
             return;
@@ -725,8 +745,9 @@ fn state_of(resource: This) -> u32 {
 }
 /// Submission tagged with the frame it belongs to `(count, lists, frame
 /// token, flags)`; frames are paced elsewhere, so it runs as a plain one.
-extern "system" fn execute_x(this: This, count: u32, lists: *const This, _token: u64, _flags: u32) {
-    execute(this, count, lists);
+/// Frame generation uses the token to match the next present.
+extern "system" fn execute_x(this: This, count: u32, lists: *const This, token: u64, _flags: u32) {
+    execute_with_token(this, count, lists, Some(token));
 }
 /// Signal with sync settings for the top and bottom of the pipe; our
 /// submissions are complete when they return, so it signals at once.
@@ -921,7 +942,7 @@ fn system_timestamp() -> u64 {
 /// Frames presented so far.
 static FRAMES: AtomicU64 = AtomicU64::new(0);
 
-#[cfg(feature = "diagnostics")]
+#[cfg(any(windows, feature = "diagnostics"))]
 pub(crate) fn presented() -> u64 {
     FRAMES.load(Ordering::Relaxed)
 }
@@ -966,6 +987,13 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    #[cfg(windows)]
+    let token = if planes > 0 {
+        // SAFETY: a positive plane count supplies the first plane.
+        unsafe { plane_parameters.as_ref() }.map(|plane| plane.token)
+    } else {
+        None
+    };
     // The room kept for render targets, and its line.
     #[cfg(windows)]
     crate::resource::targets_presented(frame);
@@ -1030,7 +1058,7 @@ extern "system" fn present(
             })
             .collect();
         let resource = shown.first().map_or(0, |plane| plane.0 as usize);
-        behind::present(this, textures, Shown { frame, resource });
+        behind::present(this, textures, Shown { frame, resource, token });
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1061,7 +1089,7 @@ extern "system" fn present(
             None
         };
         let resource = texture.as_ref().map_or(0, |t| t.0);
-        behind::present(this, texture.map(|(_, copy, state)| (copy, state, None)).into_iter().collect(), Shown { frame, resource });
+        behind::present(this, texture.map(|(_, copy, state)| (copy, state, None)).into_iter().collect(), Shown { frame, resource, token });
         called.end();
         #[cfg(feature = "diagnostics")]
         frame_ends();
@@ -1082,7 +1110,7 @@ extern "system" fn present(
             .iter()
             .map(|&(resource, part)| Some((crate::resource::host_resource(resource)?, state_of(resource), part)));
         if let Some(Some(first)) = textures.next() {
-            let what = Shown { frame, resource: shown[0].0 as usize };
+            let what = Shown { frame, resource: shown[0].0 as usize, token };
             if shown.len() == 1 {
                 show(first.0, first.1, what);
             } else {
@@ -1111,12 +1139,15 @@ fn frame_ends() {
     });
 }
 
-/// The frame a present shows, and the title's resource it shows.
+/// The frame a present shows, the title's resource it shows, and the
+/// submission token the title paired with it (frame generation matches
+/// the two).
 #[cfg(windows)]
 #[derive(Clone, Copy)]
 struct Shown {
     frame: u64,
     resource: usize,
+    token: Option<u64>,
 }
 
 /// Shows `texture`, in host state `state`, in our window.
@@ -1125,7 +1156,7 @@ fn show(texture: &windows::Win32::Graphics::Direct3D12::ID3D12Resource, state: u
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present(texture, state, what.frame);
+    let shown = host.present(texture, state, what.frame, what.token);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, state, shown);
     #[cfg(not(feature = "diagnostics"))]
@@ -1138,7 +1169,7 @@ fn show_planes(planes: &[crate::host::Shown], what: Shown) {
     let Some(host) = crate::host::host() else {
         return;
     };
-    let shown = host.present_planes(planes, what.frame);
+    let shown = host.present_planes(planes, what.frame, what.token);
     #[cfg(feature = "diagnostics")]
     blinks(what.frame, what.resource as This, planes[0].1, shown);
     #[cfg(not(feature = "diagnostics"))]

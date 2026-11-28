@@ -44,6 +44,7 @@ pub fn run(
     console: Console,
 ) -> Result<()> {
     use std::sync::Arc;
+    use victory_hle::modules::fidelityfx;
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
@@ -53,6 +54,14 @@ pub fn run(
     // A title that relaunched itself: the old process must be gone first.
     victory_hle::modules::lifecycle::wait_for_previous();
     let cfg = victory_core::Config::load()?;
+    if let Some(dir) = cfg.ffx_fg_dir.as_deref() {
+        fidelityfx::set_framegen_dir(dir);
+    }
+    let framegen = fidelityfx::framegen_requested();
+    anyhow::ensure!(
+        !framegen || matches!(console, Console::SeriesS),
+        "VICTORY_FRAMEGEN requires Series S"
+    );
     let original = std::fs::read(exe).with_context(|| format!("reading {}", exe.display()))?;
     let prepared = victory_loader::prepare(&original)?;
     let hash = prepared.original_hash.to_hex();
@@ -81,6 +90,7 @@ pub fn run(
         image.base(),
         image.info().image_base
     );
+    let native_framegen = framegen && execute && !fidelityfx::serving();
     let resolver = HleResolver::new(if strict {
         HostPolicy::none()
     } else {
@@ -110,6 +120,26 @@ pub fn run(
     });
     println!("console        {}", victory_hle::console::current().name());
     let dlls = victory_loader::load_title_dlls(image.info(), title_dir, &images, &wanted)?;
+    if native_framegen {
+        let (_, loader) = dlls
+            .iter()
+            .find(|(name, _)| name.eq_ignore_ascii_case(NATIVE_FIDELITYFX))
+            .context("frame generation requires the title's FidelityFX loader")?;
+        let export = |name| {
+            loader.export(name).with_context(|| format!("title's FidelityFX loader has no {name}"))
+        };
+        // SAFETY: these are the exports of the mapped title DLL, which lives for the run.
+        unsafe {
+            victory_hle::modules::fidelityfx::native_framegen::install(
+                loader.base(),
+                export("ffxCreateContext")?,
+                export("ffxDestroyContext")?,
+                export("ffxDispatch")?,
+            )
+        }
+        .map_err(anyhow::Error::msg)?;
+        println!("framegen       observing the title's native FidelityFX upscaler");
+    }
     for (name, dll) in &dlls {
         println!("title dll      {name} at {:#x}", dll.base());
         victory_hle::runtime::set_image_path(dll.base(), &title_dir.join(name));
@@ -161,11 +191,14 @@ pub fn run(
             println!("  missing      {}!{}", m.dll, m.symbol);
         }
     };
+    let observer = NativeFramegenImports(&with_dlls);
+    let title_imports: &dyn victory_loader::ImportResolver =
+        if native_framegen { &observer } else { &with_dlls };
     for (name, dll) in &dlls {
-        show(name, dll.bind_imports(&with_dlls, policy)?);
+        show(name, dll.bind_imports(title_imports, policy)?);
     }
     let exe_name = exe.file_name().unwrap_or_default().to_string_lossy();
-    show(&exe_name, image.bind_imports(&with_dlls, policy)?);
+    show(&exe_name, image.bind_imports(title_imports, policy)?);
     if execute {
         let size = image.info().size_of_image as usize;
         // SAFETY: the image stays mapped, and nothing of it has run yet.
@@ -199,9 +232,9 @@ pub fn run(
     }));
     // SAFETY: imports are bound; from here on we run title code.
     let main = unsafe { Arc::new(image).spawn_main(dlls)? };
-    let code = main
-        .join()
-        .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    let code = main.join();
+    victory_hle::modules::fidelityfx::shut_down();
+    let code = code.map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
     println!("title exited with {code}");
     Ok(())
 }
@@ -291,6 +324,31 @@ fn poke(base: usize, size: usize) {
     });
 }
 
+/// The title's upscaler behind its FidelityFX loader.
+#[cfg(windows)]
+const NATIVE_FIDELITYFX: &str = "amd_fidelityfx_loader_xbox.dll";
+
+#[cfg(windows)]
+struct NativeFramegenImports<'a>(&'a dyn victory_loader::ImportResolver);
+
+#[cfg(windows)]
+impl victory_loader::ImportResolver for NativeFramegenImports<'_> {
+    fn resolve(&self, dll: &str, symbol: &victory_pe::ImportSymbol) -> victory_loader::Resolution {
+        use victory_loader::{Provenance, Resolution};
+
+        let resolved = self.0.resolve(dll, symbol);
+        if dll.eq_ignore_ascii_case(NATIVE_FIDELITYFX)
+            && matches!(resolved, Resolution::Found { provenance: Provenance::Title, .. })
+            && let victory_pe::ImportSymbol::Name { name, .. } = symbol
+            && let Some(address) =
+                victory_hle::modules::fidelityfx::native_framegen::replacement(name)
+        {
+            return Resolution::Found { address, provenance: Provenance::Hle };
+        }
+        resolved
+    }
+}
+
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &victory_hle::HostPolicy, dll: &str) -> bool {
@@ -365,12 +423,13 @@ impl LateDlls {
                     inner: &old,
                     dlls: &new,
                 };
+                let observer = NativeFramegenImports(&resolver);
                 for (name, dll) in &new {
                     println!(
                         "title dll      {name} at {:#x} (loaded by the title)",
                         dll.base()
                     );
-                    show(name, dll.bind_imports(&resolver, self.policy)?);
+                    show(name, dll.bind_imports(&observer, self.policy)?);
                     set_image_path(dll.base(), &self.title_dir.join(name));
                 }
                 // Visible before their `DllMain`s run, which may load more.

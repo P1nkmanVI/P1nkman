@@ -27,11 +27,15 @@ mod copystat;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod faultbook;
 #[cfg(windows)]
+pub mod framegen;
+#[cfg(windows)]
 mod cores;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
 mod draw;
+#[cfg(windows)]
+pub mod external;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
