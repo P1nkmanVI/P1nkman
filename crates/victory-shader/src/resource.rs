@@ -23,7 +23,7 @@ pub type Site = (usize, usize);
 
 /// A byte address: a root parameter's, plus a constant and at most one
 /// value the program computes (an index times a stride, say).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Address {
     /// Index into the layout, or [`CODE`].
     pub param: usize,
@@ -151,6 +151,13 @@ pub struct Resources {
     /// ([`Tracer::lane_copies`]): they read one address, so their dwords
     /// stand in for each other.
     pub lane_copied: Vec<Site>,
+    /// Resource descriptors naming each scalar load in a `Source::Loaded`
+    /// leaf, in descriptor order (the first leaf per descriptor and load):
+    /// lowering's use lookup by load site without scanning every descriptor.
+    pub load_uses: std::collections::HashMap<Site, Vec<(Site, u8)>>,
+    /// Scalar loads a sampler descriptor's source leaves name
+    /// `Source::Loaded`.
+    pub sampler_loads: std::collections::HashSet<Site>,
     pub waterfall: Waterfall,
     /// Every `image_bvh_intersect_ray` and `image_bvh64_intersect_ray`: where
     /// its nodes are.
@@ -338,6 +345,7 @@ pub fn track(
     // The proof needs the per-lane form. Without it nothing is emitted, and
     // its failure is the one to report, so the reads stay unproven here.
     if t.lanes.is_none() {
+        index_uses(&mut out);
         return Ok(out);
     }
     for (block, (accesses, mut reads)) in first_lane_at {
@@ -371,7 +379,32 @@ pub fn track(
         .iter()
         .filter_map(|d| t.root_indexed_view(d, &out.scalar))
         .collect();
+    index_uses(&mut out);
     Ok(out)
+}
+
+/// Fills `load_uses` and `sampler_loads`: for each descriptor, the first
+/// `Source::Loaded` leaf per load site in [`Source::leaves`] order, which
+/// is what scanning the descriptors for a load finds.
+fn index_uses(out: &mut Resources) {
+    for d in &out.descriptors {
+        let mut seen = Vec::new();
+        for l in d.source.leaves() {
+            let Source::Loaded { load, first } = *l else {
+                continue;
+            };
+            match d.role {
+                Role::Resource if !seen.contains(&load) => {
+                    seen.push(load);
+                    out.load_uses.entry(load).or_default().push((d.site, first));
+                }
+                Role::Sampler => {
+                    out.sampler_loads.insert(load);
+                }
+                _ => {}
+            }
+        }
+    }
 }
 
 /// A dword after copy propagation.

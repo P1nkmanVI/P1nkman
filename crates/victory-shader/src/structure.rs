@@ -59,6 +59,9 @@ pub struct Bools {
     nodes: Vec<(u32, Bool, Bool)>,
     unique: Map<(u32, Bool, Bool), Bool>,
     memo: Map<(Bool, Bool, Bool), Bool>,
+    /// `restrict` results by (node, variable, value): nodes are never
+    /// rewritten, so they stay valid as the diagram grows.
+    restrict_memo: Map<(Bool, u32, bool), Bool>,
     atoms: Vec<Atom>,
     /// Reverse-postorder index of the block that defines each atom.
     born: Vec<usize>,
@@ -121,6 +124,7 @@ impl Bools {
             ],
             unique: Map::default(),
             memo: Map::default(),
+            restrict_memo: Map::default(),
             atoms: Vec::new(),
             born: Vec::new(),
             ids: Map::default(),
@@ -143,14 +147,14 @@ impl Bools {
     }
 
     fn vars(&self, b: Bool) -> Vec<u32> {
-        let (mut seen, mut vars, mut stack) = (Vec::new(), Vec::new(), vec![b]);
+        let (mut seen, mut vars, mut have, mut stack) =
+            (HashSet::new(), Vec::new(), HashSet::new(), vec![b]);
         while let Some(b) = stack.pop() {
             let (v, lo, hi) = self.nodes[b.0 as usize];
-            if v == TERMINAL || seen.contains(&b) {
+            if v == TERMINAL || !seen.insert(b) {
                 continue;
             }
-            seen.push(b);
-            if !vars.contains(&v) {
+            if have.insert(v) {
                 vars.push(v);
             }
             stack.extend([lo, hi]);
@@ -358,7 +362,7 @@ impl Bools {
         r
     }
 
-    fn restrict(&mut self, b: Bool, v: u32, value: bool, memo: &mut Map<Bool, Bool>) -> Bool {
+    fn restrict(&mut self, b: Bool, v: u32, value: bool) -> Bool {
         let (bv, lo, hi) = self.nodes[b.0 as usize];
         if bv == TERMINAL || bv > v {
             return b;
@@ -366,13 +370,14 @@ impl Bools {
         if bv == v {
             return if value { hi } else { lo };
         }
-        if let Some(&r) = memo.get(&b) {
+        let key = (b, v, value);
+        if let Some(&r) = self.restrict_memo.get(&key) {
             return r;
         }
-        let l = self.restrict(lo, v, value, memo);
-        let h = self.restrict(hi, v, value, memo);
+        let l = self.restrict(lo, v, value);
+        let h = self.restrict(hi, v, value);
         let r = self.mk(bv, l, h);
-        memo.insert(b, r);
+        self.restrict_memo.insert(key, r);
         r
     }
 
@@ -382,9 +387,9 @@ impl Bools {
             let x = self.mk(v, Bool::FALSE, Bool::TRUE);
             let nx = self.not(x);
             if self.implies(known, x) {
-                b = self.restrict(b, v, true, &mut Map::default());
+                b = self.restrict(b, v, true);
             } else if self.implies(known, nx) {
-                b = self.restrict(b, v, false, &mut Map::default());
+                b = self.restrict(b, v, false);
             }
         }
         b
@@ -472,14 +477,16 @@ pub fn structure_wide(program: &Program, wide: &HashSet<usize>) -> Result<Struct
     let mut l = Lanes::new(program)?;
     l.wide = wide.clone();
     loop {
-        let execs = l.masks_in_order();
-        let cond = l.paths()?;
-        let (wrong, new_derived) = l.check_joins(&cond);
+        crate::emit::time::struct_round();
+        let execs = crate::emit::time::stage(crate::emit::time::STRUCT_MASKS, || l.masks_in_order());
+        let cond = crate::emit::time::stage(crate::emit::time::STRUCT_PATHS, || l.paths())?;
+        let (wrong, new_derived) =
+            crate::emit::time::stage(crate::emit::time::STRUCT_JOINS, || l.check_joins(&cond));
         if l.b.overflow {
             return Err(TOO_LARGE);
         }
         if wrong.is_empty() && new_derived.is_empty() {
-            return l.finish(&execs, &cond);
+            return crate::emit::time::stage(crate::emit::time::STRUCT_FINISH, || l.finish(&execs, &cond));
         }
         l.unresolved.extend(wrong);
         l.derived_phis.extend(new_derived);
@@ -792,9 +799,10 @@ impl<'a> Lanes<'a> {
             .iter()
             .enumerate()
             .map(|(n, block)| {
-                // Reachability is fixed within the block. Vector instructions
-                // with the same EXEC therefore need the same guard.
-                let mut last_guard = None;
+                // Reachability is fixed within the block, so a guard is a
+                // function of EXEC alone: cache it per block, not only for
+                // runs of equal EXEC.
+                let mut guards_for: HashMap<Bool, Option<Bool>> = HashMap::default();
                 block
                     .insts
                     .iter()
@@ -805,14 +813,14 @@ impl<'a> Lanes<'a> {
                             None
                         }
                         (&Some(e), _) => {
-                            if let Some((prev, guard)) = last_guard
-                                && prev == e
-                            {
-                                return guard;
+                            if guards_for.contains_key(&e) {
+                                crate::emit::time::guard_hit();
+                            } else {
+                                crate::emit::time::guard_miss();
                             }
-                            let guard = (!b.implies(cond[n], e)).then(|| b.given(e, cond[n]));
-                            last_guard = Some((e, guard));
-                            guard
+                            *guards_for
+                                .entry(e)
+                                .or_insert_with(|| (!b.implies(cond[n], e)).then(|| b.given(e, cond[n])))
                         }
                     })
                     .collect()
@@ -1380,15 +1388,17 @@ impl<'a> Lanes<'a> {
             cond[entry] = Bool::TRUE;
         }
         for _ in 0..MAX_ROUNDS {
+            crate::emit::time::path_iter();
             let mut changed = false;
             for i in 1..self.order.len() {
                 let s = self.order[i];
                 let mut c = Bool::FALSE;
+                let mut forget_memo = Map::default();
                 for k in 0..self.incoming[s].len() {
                     let (q, taken) = self.incoming[s][k];
                     let mut e = self.edge(cond[q], q, taken);
                     if i <= self.index[q] {
-                        e = self.b.forget(e, i, &mut Map::default());
+                        e = self.b.forget(e, i, &mut forget_memo);
                     }
                     c = self.b.or(c, e);
                 }

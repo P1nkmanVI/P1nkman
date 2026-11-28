@@ -390,6 +390,9 @@ pub fn run(
     for (reason, (n, example)) in failed {
         println!("  {n:>7}  {reason}  (e.g. {example})");
     }
+    if let Some(report) = victory_shader::emit::timing_report() {
+        println!("{report}");
+    }
     Ok(())
 }
 
@@ -397,6 +400,17 @@ pub fn run(
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     let cfg = victory_core::Config::load()?;
     victory_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    // The host facts a run's device would probe are part of the cache key:
+    // without them here the translations are for no host a run has.
+    // `VICTORY_VIEW_LIMIT=<null slot>`, `VICTORY_HOST_WAVE=<lanes>`,
+    // `VICTORY_HOST_RDNA=1`: the values the run's log reports.
+    if let Some(n) = std::env::var("VICTORY_VIEW_LIMIT").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_view_heap_limit(n);
+    }
+    if let Some(n) = std::env::var("VICTORY_HOST_WAVE").ok().and_then(|v| v.parse().ok()) {
+        victory_shader::emit::set_host_max_wave(n);
+    }
+    victory_shader::emit::set_host_rdna(std::env::var_os("VICTORY_HOST_RDNA").is_some_and(|v| v == "1"));
     let paths = crate::default_paths(paths)?;
     let threads =
         jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
@@ -450,6 +464,9 @@ pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     );
     for (why, (n, hash)) in failed {
         println!("  {n:>5}  {why}  (e.g. {hash})");
+    }
+    if let Some(report) = victory_shader::emit::timing_report() {
+        println!("{report}");
     }
     Ok(())
 }
@@ -520,7 +537,7 @@ fn translate(
         }
         return;
     }
-    let programs = match native_programs(dxil) {
+    let programs = match emit::time::stage(emit::time::NATIVE, || native_programs(dxil)) {
         Ok(p) => p,
         Err(e) => return t.fail(e.to_string(), example),
     };
@@ -544,15 +561,17 @@ fn translate(
 fn translate_programs(container: &Container, programs: Vec<NativeProgram>, example: &dyn Fn() -> String, t: &mut Tally, checks: &mut Checks) {
     for p in programs {
         t.programs += 1;
-        match victory_shader::spill::build(&p) {
+        match emit::time::stage(emit::time::SPILL, || victory_shader::spill::build(&p)) {
             Ok(program) => {
                 t.translated += 1;
                 t.instructions += program.blocks.iter().map(|b| b.insts.len()).sum::<usize>();
                 // Per-lane descriptors are traced on the per-lane form; its
                 // failure is listed after the resources' and I/O's.
-                let structured = structure::structure(&program);
+                let structured = emit::time::stage(emit::time::STRUCTURE, || structure::structure(&program));
                 let lanes = structured.as_ref().ok();
-                let res = match resource::track(&program, &p.layout, p.stage, lanes) {
+                let res = match emit::time::stage(emit::time::RESOURCE, || {
+                    resource::track(&program, &p.layout, p.stage, lanes)
+                }) {
                     Ok(r) => {
                         tally_resources(&p, &r, t);
                         Some(r)
@@ -573,7 +592,7 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 let mut raised = None;
                 if graphics || compute || p.stage == HwStage::Ms {
                     t.io_programs += usize::from(graphics);
-                    match io::raise(&program, &p) {
+                    match emit::time::stage(emit::time::IO, || io::raise(&program, &p)) {
                         Ok(r) => {
                             if graphics {
                                 tally_io(&r, t);
@@ -605,7 +624,9 @@ fn translate_programs(container: &Container, programs: Vec<NativeProgram>, examp
                 if let (Some(r), Some(i), Some(s)) = (res, raised, structured) {
                     let label = || format!("{} {:?}", example(), p.stage);
                     *counter(t, p.stage, 0) += 1;
-                    match emit::emit(container, &p, &program, &s, &i, &r) {
+                    match emit::time::stage(emit::time::EMIT, || {
+                        emit::emit(container, &p, &program, &s, &i, &r)
+                    }) {
                         Ok(shader) => {
                             census_line(&label(), &p, &program, &shader);
                             *counter(t, p.stage, 1) += 1;

@@ -120,9 +120,11 @@ fn counted_in_threads(parts: &Parts) -> bool {
 pub(super) fn lower_counted(parts: &Parts, counted: bool) -> Result<Lowered, ShaderError> {
     let mut bad = HashMap::new();
     loop {
+        super::time::lower_run();
         match Lower::new(parts, &bad).run(counted) {
             Ok(l) => return Ok(l),
             Err(Stop::Retry(v, why)) => {
+                super::time::retry_why(why);
                 if bad.insert(v, why).is_some() {
                     return Err(ShaderError::Unsupported {
                         offset: 0,
@@ -323,6 +325,16 @@ struct Lower<'a> {
     samplers: Vec<[u32; 4]>,
     descriptors: HashMap<(Site, bool), &'a Source>,
     scalar: HashMap<Site, Address>,
+    /// Values instructions read, and those plus phi arguments: the "is
+    /// this read" lookups of `sized_view`, `unused_descriptor_kind` and
+    /// kin, without scanning the program per query.
+    reads_inst: HashSet<Value>,
+    reads_any: HashSet<Value>,
+    /// `Resources::scalar` by (address, mnemonic): `descriptor_data`'s
+    /// twin lookup.
+    scalar_by: HashMap<(Address, &'static str), Vec<Site>>,
+    /// `Resources::lane_copied` as a set.
+    lane_copied: HashSet<Site>,
     exports: HashMap<Site, &'a Export>,
     interps: HashMap<Site, &'a Interp>,
     handles: HashMap<(usize, Site, u8, bool, (u32, u32)), V>,
@@ -1804,6 +1816,32 @@ impl<'a> Lower<'a> {
                 .map(|d| ((d.site, d.role == Role::Sampler), &d.source))
                 .collect(),
             scalar: x.res.scalar.iter().copied().collect(),
+            reads_inst: p
+                .blocks
+                .iter()
+                .flat_map(|b| &b.insts)
+                .flat_map(|i| i.reads.iter().map(|r| r.1))
+                .collect(),
+            reads_any: {
+                let mut r: HashSet<Value> = p
+                    .blocks
+                    .iter()
+                    .flat_map(|b| &b.insts)
+                    .flat_map(|i| i.reads.iter().map(|x| x.1))
+                    .collect();
+                r.extend(p.blocks.iter().flat_map(|b| &b.phis).flat_map(|phi| phi.args.iter().copied()));
+                r
+            },
+            scalar_by: x.res.scalar.iter().fold(
+                HashMap::new(),
+                |mut m, &(s, a)| {
+                    m.entry((a, p.blocks[s.0].insts[s.1].name()))
+                        .or_insert_with(Vec::new)
+                        .push(s);
+                    m
+                },
+            ),
+            lane_copied: x.res.lane_copied.iter().copied().collect(),
             exports: x.io.exports.iter().map(|e| (e.site, e)).collect(),
             interps: {
                 let mut m: HashMap<Site, &Interp> = x.io.interps.iter().map(|(s, i)| (*s, i)).collect();
@@ -2496,38 +2534,44 @@ impl<'a> Lower<'a> {
             self.s.m.terminate(done, Term::Ret);
             self.s.entry = body;
         }
-        self.find_coherent();
-        self.halves_only = self.places_read_as_halves();
         let order = crate::ir::reverse_postorder(&p.blocks);
-        for (n, &b) in order.iter().enumerate() {
-            self.rpo[b] = n;
-        }
-        for (n, &b) in order.iter().enumerate() {
-            self.block[b] = Some(if n == 0 {
-                self.s.entry
-            } else {
-                self.s.m.new_block()
-            });
-        }
-        // Loop headers count iterations (`LOOP_LIMIT`).
-        for &b in &order {
-            let header = p.blocks[b]
-                .preds
-                .iter()
-                .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
-            if header {
-                let blk = self.block[b].expect("reachable");
-                let phi = self.s.m.phi(blk, self.s.t.i32);
-                self.counters.insert(b, (phi, Vec::new()));
+        super::time::stage(super::time::LOWER_PRE, || {
+            self.find_coherent();
+            self.halves_only = self.places_read_as_halves();
+            for (n, &b) in order.iter().enumerate() {
+                self.rpo[b] = n;
             }
-        }
+            for (n, &b) in order.iter().enumerate() {
+                self.block[b] = Some(if n == 0 {
+                    self.s.entry
+                } else {
+                    self.s.m.new_block()
+                });
+            }
+            // Loop headers count iterations (`LOOP_LIMIT`).
+            for &b in &order {
+                let header = p.blocks[b]
+                    .preds
+                    .iter()
+                    .any(|&q| self.block[q].is_some() && self.rpo[b] <= self.rpo[q]);
+                if header {
+                    let blk = self.block[b].expect("reachable");
+                    let phi = self.s.m.phi(blk, self.s.t.i32);
+                    self.counters.insert(b, (phi, Vec::new()));
+                }
+            }
+        });
         self.cur = self.s.entry;
-        self.find_sections();
-        self.inputs()?;
-        if let Some(mesh) = self.s.mesh {
-            self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
-            self.block[order[0]] = Some(self.cur);
-        }
+        super::time::stage(super::time::LOWER_MID, || {
+            self.find_sections();
+            self.inputs()?;
+            if let Some(mesh) = self.s.mesh {
+                self.mesh_prologue(mesh).map_err(|w| unsupported(0, w))?;
+                self.block[order[0]] = Some(self.cur);
+            }
+            Ok::<(), Stop>(())
+        })?;
+        super::time::stage(super::time::LOWER_BLOCKS, || -> Result<(), Stop> {
         for &b in &order {
             self.cur = self.block[b].expect("reachable");
             self.cur_ir = b;
@@ -2560,7 +2604,7 @@ impl<'a> Lower<'a> {
             }
             let mut i = 0;
             while i < p.blocks[b].insts.len() {
-                self.inst(b, i)?;
+                super::time::inst(p.blocks[b].insts[i].name(), || self.inst(b, i))?;
                 self.mirror_writes(b, i)?;
                 if let Some(end) = self.sections.get(&b).and_then(|s| s.get(&i)).map(|s| s.end) {
                     for j in i + 1..end {
@@ -2578,7 +2622,9 @@ impl<'a> Lower<'a> {
             self.tail[b] = Some(self.cur);
             self.exit(b)?;
         }
-        self.fill_phis()?;
+        Ok(())
+        })?;
+        super::time::stage(super::time::LOWER_PHIS, || self.fill_phis())?;
         let user_data = self.user_reads.values().copied().collect();
         self.s.samplers = self.samplers.len() as u32;
         let root_cbvs = self.s.root_cbvs.iter().map(|r| r.0).collect();
@@ -2587,6 +2633,10 @@ impl<'a> Lower<'a> {
         let half_views = std::mem::take(&mut self.half_views).into_iter().collect();
         let cmp_samplers = self.s.cmp_samplers;
         let wave_size = self.s.wave_size;
+        #[cfg(test)]
+        let (nonuniform_handles, wave_ops) =
+            (self.s.nonuniform_handles, self.s.flags & flags::WAVE_OPS != 0);
+        let dxil = super::time::stage(super::time::LOWER_FINISH, || self.s.finish());
         Ok(Lowered {
             wave_size,
             cmp_samplers,
@@ -2595,10 +2645,10 @@ impl<'a> Lower<'a> {
             root_uavs,
             half_views,
             #[cfg(test)]
-            nonuniform_handles: self.s.nonuniform_handles,
+            nonuniform_handles,
             #[cfg(test)]
-            wave_ops: self.s.flags & flags::WAVE_OPS != 0,
-            dxil: self.s.finish(),
+            wave_ops,
+            dxil,
             user_data,
             samplers: self.samplers,
         })
@@ -3159,12 +3209,7 @@ impl<'a> Lower<'a> {
     ///   the record count, nothing else.
     fn sized_view(&self, inst: &Inst, site: Site, code: u8, count: u32) -> Option<bool> {
         let dword = |k: u8| inst.write(Reg::S(code + k));
-        let read = |v: Value| {
-            self.x.p.blocks.iter().any(|b| {
-                b.insts.iter().any(|i| i.reads.iter().any(|r| r.1 == v))
-                    || b.phis.iter().any(|p| p.args.contains(&v))
-            })
-        };
+        let read = |v: Value| self.reads_any.contains(&v);
         let only = |allowed: &[u8]| {
             (0..count as u8).all(|k| allowed.contains(&k) || !dword(k).is_some_and(read))
         };
@@ -6595,22 +6640,18 @@ impl<'a> Lower<'a> {
         // How the program uses the descriptor tells the view's kind: an image or buffer
         // instruction before a scalar buffer load, which reads any buffer.
         let x = self.x;
-        let uses = |of: Site| {
-            x.res
-                .descriptors
-                .iter()
-                .filter(|d| d.role == Role::Resource)
-                .filter_map(move |d| {
-                    d.source.leaves().into_iter().find_map(|l| match *l {
-                        Source::Loaded { load, first } if load == of => Some((d.site, first)),
-                        _ => None,
-                    })
-                })
-        };
         let by_scalar_load = |u: &(Site, u8)| {
             matches!(x.p.blocks[u.0.0].insts[u.0.1].fields, Fields::Smem { .. })
         };
-        let use_of = |of: Site| uses(of).find(|u| !by_scalar_load(u)).or_else(|| uses(of).next());
+        // The resource descriptors naming `of` in a `Source::Loaded` leaf,
+        // indexed once per program (`Resources::load_uses`).
+        let use_of = |of: Site| -> Option<(Site, u8)> {
+            let list = x.res.load_uses.get(&of)?;
+            list.iter()
+                .copied()
+                .find(|u| !by_scalar_load(u))
+                .or_else(|| list.first().copied())
+        };
         // The console compiler loads a descriptor again wherever it needs it, and for a
         // size it reads the dwords of a load that nothing uses as a descriptor (a texture
         // picked from the heap by an index held per lane: one load for its width, one for
@@ -6621,12 +6662,12 @@ impl<'a> Lower<'a> {
         let address = self.scalar.get(&site).copied();
         let twin = || {
             let a = address?;
-            let same = |s: Site| x.p.blocks[s.0].insts[s.1].name() == inst.name();
-            x.res
-                .scalar
+            self.scalar_by
+                .get(&(a, inst.name()))?
                 .iter()
-                .filter(|(s, b)| *s != site && *b == a && same(*s))
-                .find_map(|(s, _)| use_of(*s))
+                .copied()
+                .filter(|&s| s != site)
+                .find_map(|s| use_of(s))
         };
         let use_at = use_of(site).or_else(twin);
         // A view whose kind no use tells, but what is read of it does.
@@ -6654,7 +6695,7 @@ impl<'a> Lower<'a> {
             // copies its dwords and compares them, lane against first lane, and every load
             // that reaches those lanes reads one address. Each dword stands in as its place
             // in the table, so the lanes compare equal as they do on the console.
-            if self.x.res.lane_copied.contains(&site)
+            if self.lane_copied.contains(&site)
                 && let Some(a) = self.scalar.get(&site).copied()
             {
                 for k in 0..count {
@@ -6666,12 +6707,7 @@ impl<'a> Lower<'a> {
             // A sampler's descriptor: no program reads its dwords as numbers, so where one
             // meets numbers at a join the register is dead on that path (`dead`), as a
             // descriptor's address or format is.
-            let sampler = x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            });
+            let sampler = x.res.sampler_loads.contains(&site);
             if sampler {
                 self.stale.extend(inst.writes.iter().map(|w| w.1));
                 return Err("a sampler's descriptor read as data");
@@ -6703,7 +6739,7 @@ impl<'a> Lower<'a> {
                     inst.machine.offset,
                     inst.name(),
                     address,
-                    self.x.res.lane_copied.contains(&site)
+                    self.lane_copied.contains(&site)
                 );
             }
             return Err("a descriptor read only as data");
@@ -6906,14 +6942,7 @@ impl<'a> Lower<'a> {
     ) -> Option<(u8, (u32, u32), Option<u32>, bool, Option<&'a UsedResource>)> {
         // Kept per lane and compared (`Resources::lane_copied`), or a sampler's: the cases
         // `descriptor_data` handles on their own.
-        if self.x.res.lane_copied.contains(&site)
-            || self.x.res.descriptors.iter().any(|d| {
-                d.role == Role::Sampler
-                    && d.source.leaves().into_iter().any(
-                        |l| matches!(*l, Source::Loaded { load, .. } if load == site),
-                    )
-            })
-        {
+        if self.lane_copied.contains(&site) || self.x.res.sampler_loads.contains(&site) {
             return None;
         }
         let used = self.used_kind(&Source::Loaded {
@@ -6924,14 +6953,8 @@ impl<'a> Lower<'a> {
             return None;
         }
         let read = |k: u32| {
-            inst.write(Reg::S(code + k as u8)).is_some_and(|v| {
-                self.x
-                    .p
-                    .blocks
-                    .iter()
-                    .flat_map(|b| &b.insts)
-                    .any(|i| i.reads.iter().any(|r| r.1 == v))
-            })
+            inst.write(Reg::S(code + k as u8))
+                .is_some_and(|v| self.reads_inst.contains(&v))
         };
         let uav = used.is_some_and(|u| u.kind == ResourceType::Uav);
         let u = if uav { 0x1000 } else { 0 };
