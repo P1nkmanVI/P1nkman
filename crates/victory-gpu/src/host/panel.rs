@@ -29,7 +29,7 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
+const COLUMNS: u32 = 55;
 const LINES: u32 = 10;
 const RIM: u32 = 3;
 
@@ -84,14 +84,14 @@ fn scale(height: u32) -> u32 {
 }
 
 /// Whether a dot of the picture of `lines` is white.
-fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
+fn lit(lines: &[Vec<u8>], shape: Shape, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
     if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.get((x / CELL.0) as usize)) else {
         return false;
     };
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
@@ -99,13 +99,14 @@ fn lit(lines: &[String], shape: Shape, x: u32, y: u32) -> bool {
 
 /// The box as rows of `pitch` bytes.
 fn painted(lines: &[String], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    let lines: Vec<Vec<u8>> = lines.iter().map(|line| line.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect()).collect();
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, shape, x, y))];
+            let colour = colours[usize::from(lit(&lines, shape, x, y))];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -176,8 +177,8 @@ fn process_memory() -> (u64, u64) {
 /// The frame generation line: `per` frames shown for each one rendered.
 fn generated(fps: f64, per: u32) -> String {
     match per {
-        0 | 1 => "FRAME GEN OFF".to_owned(),
-        per => format!("FRAME GEN {per}X  SHOWN {:.1} FPS", fps * f64::from(per)),
+        0 | 1 => "GERAÇÃO DE QUADROS DESATIVADA".to_owned(),
+        per => format!("GERAÇÃO {per}X  EXIBIDOS {:.1} FPS", fps * f64::from(per)),
     }
 }
 
@@ -190,20 +191,20 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, host: &Host) -> Vec
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("FPS {fps:.1}  QUADRO {ms:.1} MS  MAIOR {worst:.0}"),
         generated(fps, crate::streamline::shown_per_frame()),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("SUBMIT BUSY {:.1}  WAITS FOR GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
-        format!("GPU BUSY {:.1}  IDLE BEHIND US {:.1}", ms - idle, c[2] / 1e3),
+        format!("DESENHOS {:.0}  DESCARTADOS {:.0}", c[10], c[8]),
+        format!("ENVIO OCUPADO {:.1}  ESPERA GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
+        format!("GPU OCUPADA {:.1}  OCIOSA POR NÓS {:.1}", ms - idle, c[2] / 1e3),
         if cfg!(feature = "diagnostics") {
-            format!("RECORDING {:.0} MS  COPY BACK {:.1}", c[9] / 1e6, c[5] / 1e3)
+            format!("GRAVAÇÃO {:.0} MS  RETORNO {:.1}", c[9] / 1e6, c[5] / 1e3)
         } else {
-            format!("COPY BACK {:.1} MS", c[5] / 1e3)
+            format!("RETORNO {:.1} MS", c[5] / 1e3)
         },
-        format!("MB UP {:.0}  TEXTURES {:.0}  BACK {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
-        format!("RAM {:.1} GB  IN MEMORY {:.1}", gb(private), gb(working)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
-        format!("THIS PANEL {:.0} US A FRAME", cost),
+        format!("MB ENVIO {:.0}  TEXTURAS {:.0}  RETORNO {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
+        format!("RAM {:.1} GB  NA MEMÓRIA {:.1}", gb(private), gb(working)),
+        format!("VRAM {:.1}/{:.1} GB  COMPARTILHADA {:.1}", gb(used), gb(budget), gb(shared)),
+        format!("ESTE PAINEL {:.0} US POR QUADRO", cost),
     ]
 }
 
@@ -488,8 +489,8 @@ mod tests {
     /// The frame generation line fits the box and says what is shown.
     #[test]
     fn generated_frames_are_told() {
-        assert_eq!(generated(27.5, 1), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, 6), "FRAME GEN 6X  SHOWN 165.0 FPS");
+        assert_eq!(generated(27.5, 1), "GERAÇÃO DE QUADROS DESATIVADA");
+        assert_eq!(generated(27.5, 6), "GERAÇÃO 6X  EXIBIDOS 165.0 FPS");
         assert!(generated(999.9, 6).len() <= COLUMNS as usize);
     }
 

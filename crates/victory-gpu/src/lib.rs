@@ -18,6 +18,8 @@
 #[cfg(windows)]
 mod ahead;
 mod ambient;
+#[cfg(windows)]
+mod barra;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
 #[cfg(windows)]

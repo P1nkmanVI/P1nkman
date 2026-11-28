@@ -201,7 +201,7 @@ pub static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "P1nkman",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
