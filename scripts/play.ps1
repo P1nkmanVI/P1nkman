@@ -23,8 +23,13 @@ $settings = @{
     VICTORY_PIPELINE_BOOK = '1'; VICTORY_NO_WATCHDOG = '1'; VICTORY_D3D12_DRED = 'light'; VICTORY_SKIP_PIPELINES = 'none'
     VICTORY_TEXTURE_NO_WAIT = '1'; VICTORY_RELAY = '2'; VICTORY_WIDE_BACK = '1'; VICTORY_CARD_REHASH_RUNS = '1'
     VICTORY_JOIN_COPIES = '1'; VICTORY_INDIRECT_WINDOW = '1'; VICTORY_RELAY_COPY = '1'; VICTORY_CARD_STEPS = '2'
-    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '0'
+    VICTORY_INDIRECT_BATCH = '2'; VICTORY_MAP_THREADS = '1'; VICTORY_TITLE_PRIORITIES = '0'; VICTORY_CARD_AWAKE = '1'
     VICTORY_SHOW_AFTER = '1'; VICTORY_CARD_BUFFERS_MIN_KB = '64'
+    # NVIDIA-safe fixes measured in cool_fox: the write guard misses some of the title's writes
+    # (skin and frame read as colour noise) so it hashes at every check; levels on demand keep
+    # ~3 GB of card memory for texture levels the title does not hold; no pipeline wait means a
+    # frame never stalls ~500 ms for a translation (draws drop instead, as cool_fox's NVIDIA runs).
+    VICTORY_TEXTURE_GUARD = '0'; VICTORY_LEVELS_ON_DEMAND = '1'; VICTORY_PIPELINE_WAIT_MS = '0'
     # The title's buffer of constants as a copy in the card's memory (the faster way on NVIDIA).
     VICTORY_PORT_CONSTANTS = '0'
     # The stand-in for the ray-traced indirect light: a faint constant inside rooms, raised where a
@@ -35,8 +40,11 @@ $settings = @{
 if ($Safe) {
     $settings.VICTORY_UNDER_WIDE = '0'; $settings.VICTORY_LAND_ECHO = '0'
 } else {
-    # Thin lists, the shared guard and the journal, the list of changed copies, the lean compare.
-    $settings.VICTORY_THIN = '1'; $settings.VICTORY_JOIN_PARTS = '8'; $settings.VICTORY_UPLOAD_AHEAD = '1'
+    # The shared guard and the journal, the list of changed copies, the lean compare, uploads
+    # ahead. Thin lists and joined parts stay OFF on NVIDIA (cool_fox's Play-VIctory.cmd): with
+    # THIN the head skin of people is not drawn, and JOIN_PARTS repeats frames of the opening
+    # video; AMD cards take them with -More @{VICTORY_THIN='1'; VICTORY_JOIN_PARTS='8'}.
+    $settings.VICTORY_UPLOAD_AHEAD = '1'
     $settings.VICTORY_PORT_GUARD = '1'; $settings.VICTORY_PORT_JOURNAL = '1'
     $settings.VICTORY_CARD_TOUCHED = '1'; $settings.VICTORY_CARD_COMPARE_EVERY = '30'
 }
