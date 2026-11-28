@@ -1659,10 +1659,19 @@ pub(crate) fn host_made<'a>(
 /// reported budget so 4–6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
+    texture_floor_bytes_limited(vram_budget, crate::residency::limited_host_ram())
+}
+
+#[cfg(any(windows, test))]
+fn texture_floor_bytes_limited(vram_budget: Option<u64>, limited: bool) -> u64 {
+    // On PCs whose RAM is the binding constraint the host copies are the
+    // largest single allocation the emulator holds; half the usual floor
+    // still covers the textures a scene is looking at.
     const MAX_FLOOR: u64 = 2 << 30;
+    let most = if limited { MAX_FLOOR / 2 } else { MAX_FLOOR };
     match vram_budget {
-        Some(budget) => MAX_FLOOR.min(budget / 4),
-        None => MAX_FLOOR,
+        Some(budget) => most.min(budget / 4),
+        None => most,
     }
 }
 
@@ -1691,6 +1700,11 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
     let floor = texture_floor_bytes(memory.map(|[budget, ..]| budget));
     if filled < floor {
         return true;
+    }
+    // Commit nearly exhausted: no new host copies past the floor, whatever
+    // room the card reports (the card's memory is not the PC's RAM).
+    if crate::residency::critical_commit() {
+        return false;
     }
     match memory {
         // What is kept for card copies of title buffers not made yet
@@ -2201,6 +2215,9 @@ pub(crate) fn let_go_idle() {
         }
         _ => (crate::host::vram_idle_ms(memory), u64::MAX),
     };
+    // Host RAM, not the card, is what runs out on small PCs: copies idle
+    // for seconds are let go instead of being kept for minutes.
+    let idle_ms = if crate::residency::pressured() { idle_ms.min(10_000) } else { idle_ms };
     // For the trail (`crate::host::trail`): how many went, their bytes,
     // and the first one.
     let (mut went, mut bytes, mut first) = (0u64, 0u64, None);
@@ -2682,6 +2699,7 @@ fn host_texture_as(
         }
     };
     if let Err(e) = &made {
+        crate::residency::allocation_error(&e);
         tracing::warn!(error = %e, desc = ?d, reserved, "no host texture");
     }
     if !reserved
@@ -4805,13 +4823,15 @@ float4 lit() : SV_Target { return 1.0; }
     #[test]
     fn texture_floor_scales_with_vram_budget() {
         const GIB: u64 = 1 << 30;
-        assert_eq!(texture_floor_bytes(None), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(4 * GIB)), GIB);
-        assert_eq!(texture_floor_bytes(Some(6 * GIB)), 6 * GIB / 4);
-        assert_eq!(texture_floor_bytes(Some(8 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(12 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(24 * GIB)), 2 * GIB);
-        assert_eq!(texture_floor_bytes(Some(32 * GIB)), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(None, false), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(4 * GIB), false), GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(6 * GIB), false), 6 * GIB / 4);
+        assert_eq!(texture_floor_bytes_limited(Some(8 * GIB), false), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(12 * GIB), false), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(24 * GIB), false), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(32 * GIB), false), 2 * GIB);
+        assert_eq!(texture_floor_bytes_limited(None, true), GIB);
+        assert_eq!(texture_floor_bytes_limited(Some(8 * GIB), true), GIB);
     }
 
     /// A placed texture viewed from a later level has a host copy of that

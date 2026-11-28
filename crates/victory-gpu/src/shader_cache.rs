@@ -37,13 +37,14 @@ pub(crate) fn counts() -> (u64, u64) {
     (HITS.load(Ordering::Relaxed), MISSES.load(Ordering::Relaxed))
 }
 
-/// What identifies a translation beside its container: the translator
-/// (the BLAKE3 of its sources, `build.rs`), the settings it runs with, and
-/// what it was told of the host. Not our executable: a rebuild of anything
-/// else used to translate every shader again.
+/// What identifies a translation beside its container. The shader crate owns
+/// the canonical fingerprint of its source, settings, and host capabilities;
+/// this runtime adds its cache encoding/version fingerprint. Keeping the
+/// settings list in one place prevents new translation switches from serving
+/// stale DXIL.
 fn build() -> [u8; 32] {
-    // The view heap's null slot differs by host GPU: a translation cached
-    // without the clamp must not be served (`host_settings` below).
+    // Probe host facts before taking the fingerprint (wave size and view
+    // limits are part of the translation).
     crate::descriptor::host::probe_view_limit();
     static FIXED: OnceLock<Vec<u8>> = OnceLock::new();
     let fixed = FIXED.get_or_init(|| {
@@ -55,51 +56,11 @@ fn build() -> [u8; 32] {
             );
         }
         let mut bytes = env!("VICTORY_TRANSLATOR").as_bytes().to_vec();
-        bytes.extend_from_slice(&limit.to_le_bytes());
-        // Which group barriers wait is part of the translation too.
-        bytes.push(victory_shader::emit::group_sync());
-        // So are the switches that pick the form of a wave64 program:
-        // without them here a run with `VICTORY_WAVE_WIDE=0` was
-        // served the translations an earlier run of the same
-        // executable had cached with the switch unset.
-        for name in [
-            "VICTORY_WAVE_WIDE",
-            "VICTORY_WAVE_DEEP_SKIPS",
-            "VICTORY_WAVE_OWN_BITS",
-            "VICTORY_WAVE_LOCAL",
-            "VICTORY_GUARDED_DESCRIPTORS",
-            "VICTORY_WAVE_WIDE_FOR",
-            "VICTORY_WAVE_EARLY_OUTS",
-            "VICTORY_WAVE_SELECTIVE_SKIPS",
-            "VICTORY_WAVE_EARLY_OUTS_EXCHANGE",
-            "VICTORY_WAVE_ATOMICS",
-            "VICTORY_F16_NEAREST",
-            "VICTORY_HELPER_OWN",
-            "VICTORY_FIRSTLANE_OWN",
-            "VICTORY_FIRST_HALF",
-            "VICTORY_STRICT_JOINS",
-            "VICTORY_MESH_OUTPUT_STRICT",
-            "VICTORY_BVH_FENCES",
-            "VICTORY_BVH_BOUNDS",
-            // Whether the ray-tracing node test always misses.
-            "VICTORY_RT_MISS",
-        ] {
-            bytes.extend_from_slice(name.as_bytes());
-            bytes.push(b'=');
-            if let Some(value) = std::env::var_os(name) {
-                bytes.extend_from_slice(value.as_encoded_bytes());
-            }
-            bytes.push(0);
-        }
-        // And which clean-up passes ran over the translated code.
-        bytes.extend_from_slice(&victory_shader::emit::shader_opt().to_le_bytes());
+        bytes.extend_from_slice(&victory_shader::emit::translation_fingerprint());
         bytes
     });
     let mut hash = blake3::Hasher::new();
     hash.update(fixed);
-    for value in victory_shader::emit::host_settings() {
-        hash.update(&value.to_le_bytes());
-    }
     *hash.finalize().as_bytes()
 }
 

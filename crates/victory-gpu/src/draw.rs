@@ -461,6 +461,10 @@ pub(crate) struct State {
     /// the indirect light follows (`crate::ambient`): root parameter, bytes
     /// into the view heap.
     ambient_tables: Vec<(u8, u32)>,
+    /// Scratch kept between binds of shaders that read title memory by address.
+    memory_addresses: Vec<u64>,
+    memory_written: Vec<u64>,
+    memory_constants: Vec<u32>,
     /// What the host list has: pipeline, root signature, heaps.
     host_pipeline: usize,
     /// Graphics, compute.
@@ -1046,7 +1050,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
 
 impl State {
     pub(crate) fn reset(&mut self, pipeline: This) {
-        *self = State::default();
+        let mut next = State::default();
+        next.memory_addresses = std::mem::take(&mut self.memory_addresses);
+        next.memory_written = std::mem::take(&mut self.memory_written);
+        next.memory_constants = std::mem::take(&mut self.memory_constants);
+        next.memory_addresses.clear();
+        next.memory_written.clear();
+        next.memory_constants.clear();
+        *self = next;
         self.pipeline = pipeline as usize;
     }
 
@@ -1373,7 +1384,7 @@ impl State {
             once!(kind, "a shader reads a host value this build does not know");
             return 0;
         }
-        let address = self.view_address(compute, slot, dword);
+        let address = Self::view_address(self.roots_ref(compute), slot, dword);
         if address == 0 {
             // The first few say what lies there instead.
             static SAID: AtomicU64 = AtomicU64::new(0);
@@ -1394,8 +1405,8 @@ impl State {
 
     /// The title address the view at dword `dword` of the table in root
     /// slot `slot` starts at, 0 without one.
-    fn view_address(&self, compute: bool, slot: u8, dword: u32) -> u64 {
-        match self.roots_ref(compute).get(usize::from(slot)) {
+    fn view_address(roots: &[Root], slot: u8, dword: u32) -> u64 {
+        match roots.get(usize::from(slot)) {
             Some(&Root::Table(table)) => crate::descriptor::view(table + u64::from(dword) * 4)
                 .and_then(|view| crate::descriptor::host::view_address(&view))
                 .unwrap_or(0),
@@ -1409,7 +1420,7 @@ impl State {
     /// the views whose addresses it takes (`t`: the ray-tracing structures
     /// it walks).
     fn memory_ready(
-        &self,
+        &mut self,
         list: &HostList,
         t: &crate::pipeline::Translated,
         compute: bool,
@@ -1419,18 +1430,24 @@ impl State {
             0 => None,
             h => crate::descriptor::heap(h as This).host(),
         }?;
-        let (mut addresses, mut constants) = (Vec::new(), Vec::new());
+        let addresses = &mut self.memory_addresses;
+        let written = &mut self.memory_written;
+        let constants = &mut self.memory_constants;
+        addresses.clear();
+        written.clear();
+        constants.clear();
+        let roots = if compute { &self.compute } else { &self.graphics };
         // (What it may write: its root views of unordered access.)
-        let written: Vec<u64> = t
-            .used
-            .iter()
-            .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
-            .filter_map(|u| match self.roots_ref(compute).get(usize::from(u.slot)) {
-                Some(&Root::View(address)) => Some(address),
-                _ => None,
-            })
-            .collect();
-        for root in self.roots_ref(compute) {
+        written.extend(
+            t.used
+                .iter()
+                .filter(|u| u.kind == ResourceType::Uav && u.root == RootType::Descriptor)
+                .filter_map(|u| match roots.get(usize::from(u.slot)) {
+                    Some(&Root::View(address)) => Some(address),
+                    _ => None,
+                }),
+        );
+        for root in roots {
             match root {
                 // (Of a program that only walks structures, the structures'
                 // views below: its root views are constants and tables.)
@@ -1441,10 +1458,10 @@ impl State {
         }
         for u in &t.host.user_data {
             if u.root == RootType::Other(victory_shader::emit::USER_VIEW_ADDRESS) {
-                addresses.push(self.view_address(compute, u.slot, u.dword));
+                addresses.push(Self::view_address(roots, u.slot, u.dword));
             }
         }
-        crate::memory::ready(list, heap, &addresses, &written, &constants, use_, t.threads)
+        crate::memory::ready(list, heap, addresses, written, constants, use_, t.threads)
     }
 
     /// The bound heap holding `handle`.
@@ -1577,16 +1594,20 @@ impl State {
         // Heaps first: a root signature with directly indexed heaps must be
         // set after them.
         if self.host_heaps != self.heaps {
-            let heaps: Vec<Option<ID3D12DescriptorHeap>> = self
-                .heaps
-                .iter()
-                .filter(|&&h| h != 0)
-                .filter_map(|&h| crate::descriptor::heap(h as This).host())
-                .map(|h| Some(h.heap.clone()))
-                .collect();
+            let mut heaps = [None, None];
+            let mut count = 0;
+            for &h in &self.heaps {
+                if h != 0
+                    && let Some(heap) = crate::descriptor::heap(h as This).host()
+                {
+                    heaps[count] = Some(heap.heap.clone());
+                    count += 1;
+                }
+            }
+            let heaps = &heaps[..count];
             heaps.iter().flatten().for_each(|h| list.keep(h));
             // SAFETY: an open list and shader-visible heaps.
-            unsafe { l.SetDescriptorHeaps(&heaps) };
+            unsafe { l.SetDescriptorHeaps(heaps) };
             self.host_heaps = self.heaps;
             self.host_roots = [0; 2];
         }
@@ -2280,7 +2301,14 @@ impl State {
         });
         let per_frame = match asked {
             Some(mb) => mb << 20,
-            None => staging_budget_per_frame(memory.map(|[budget, ..]| budget)),
+            None => {
+                let base = staging_budget_per_frame(memory.map(|[budget, ..]| budget));
+                if crate::residency::limited_host_ram() {
+                    base.min(128 << 20)
+                } else {
+                    base
+                }
+            }
         };
         static FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
         static SPENT: AtomicU64 = AtomicU64::new(0);
@@ -2388,6 +2416,19 @@ impl State {
                 (std::time::Duration::from_millis(ms), SPENT.load(Ordering::Relaxed).saturating_add(bytes))
             }
             None => (span, per_frame),
+        };
+        // Apply the shared frame ceiling after early-pass and catch-up budgets.
+        // A bake samples its inputs immediately and cannot retry that draw.
+        let bytes_at_most = if baking || asked.is_some() {
+            bytes_at_most
+        } else {
+            crate::residency::prefetch_limit(
+                bytes_at_most,
+                crate::residency::pressured(),
+                crate::residency::critical_commit(),
+                crate::residency::limited_host_ram(),
+                crate::texture::live_staging_bytes(),
+            )
         };
         let began = std::time::Instant::now();
         BAKE_SERVED.store(0, Ordering::Relaxed);
@@ -2544,6 +2585,13 @@ impl State {
                     );
                 }
             }
+            // Gate new host texture creation / staging on commit reserve after
+            // `mapped == 0` reclamation has run, and before mirroring a slot
+            // to an unuploaded texture.
+            if !crate::residency::admit_texture_pass(baking) {
+                served = false;
+                break;
+            }
             // A slot that shows the texture by an earlier view of it (one
             // from another level) goes on doing so until the upload of what
             // the new one shows has run.
@@ -2565,6 +2613,10 @@ impl State {
                 }
             };
             let placed = view.as_ref().and_then(crate::descriptor::host::placed_texture);
+            if crate::residency::upload_refused() {
+                served = false;
+                break;
+            }
             let resource = match placed.as_ref().or(view.as_ref()) {
                 Some(&View::Shader(resource, _)) => resource as This,
                 _ => {
@@ -2574,6 +2626,10 @@ impl State {
                 }
             };
             let texture = crate::resource::host_resource(resource);
+            if crate::residency::upload_refused() {
+                served = false;
+                break;
+            }
             let title_fills = texture.is_some_and(crate::texture::title_written);
             if !title_fills {
                 at_once();
@@ -2632,7 +2688,12 @@ impl State {
                     crate::texture::ahead::send(job);
                 }
             }
+            if ahead.is_none() && crate::residency::upload_refused() {
+                served = false;
+                break;
+            }
             let late = late && ahead.is_none();
+            let _ = crate::residency::take_staging_deferred();
             if let Some(view) = &view
                 && ahead.is_none()
             {
@@ -2641,6 +2702,15 @@ impl State {
                 crate::texture::PICKING.set(Some(there.filter(|_| partly.is_none()).unwrap_or(u64::MAX)));
                 readable(list, sampled.kind, view);
                 crate::texture::PICKING.set(None);
+            }
+            // A failed or deferred staging allocation leaves this slot due.
+            // Publishing it or marking it served would lose the only retry for
+            // some materials.
+            if ahead.is_none()
+                && (crate::residency::take_staging_deferred() || crate::residency::upload_refused())
+            {
+                served = false;
+                break;
             }
             if shows_other && let Some(handle) = heap.handle(index) {
                 host.texture_slot_flip(list, index, handle);
@@ -3603,11 +3673,12 @@ impl State {
                                 TESTED_DEPTH.set((tested.0, true));
                             }
                         } else if let Some(view) = crate::descriptor::host::listed_view(recording, words) {
+                            let _ = crate::residency::take_staging_deferred();
                             TESTED_DEPTH.set((tested.0, false));
                             readable(list, kind, &view);
                             let depth = TESTED_DEPTH.get().1;
                             TESTED_DEPTH.set((tested.0, tested.1 || depth));
-                            if kind == ResourceType::Srv {
+                            if kind == ResourceType::Srv && !crate::residency::take_staging_deferred() {
                                 listed.ready = (list.epoch(), tested.0, depth);
                             }
                         }
@@ -4726,7 +4797,30 @@ fn staging_budget_per_frame(vram_budget: Option<u64>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::staging_budget_per_frame;
+    use super::{State, staging_budget_per_frame};
+
+    #[test]
+    fn reset_keeps_memory_scratch_without_its_contents() {
+        let mut state = State::default();
+        state.memory_addresses = Vec::with_capacity(8);
+        state.memory_written = Vec::with_capacity(4);
+        state.memory_constants = Vec::with_capacity(16);
+        state.memory_addresses.extend([1, 2]);
+        state.memory_written.push(3);
+        state.memory_constants.extend([4, 5]);
+        let addresses = state.memory_addresses.as_ptr();
+        let written = state.memory_written.as_ptr();
+        let constants = state.memory_constants.as_ptr();
+
+        state.reset(std::ptr::null());
+
+        assert!(state.memory_addresses.is_empty());
+        assert!(state.memory_written.is_empty());
+        assert!(state.memory_constants.is_empty());
+        assert_eq!(state.memory_addresses.as_ptr(), addresses);
+        assert_eq!(state.memory_written.as_ptr(), written);
+        assert_eq!(state.memory_constants.as_ptr(), constants);
+    }
 
     #[test]
     fn staging_budget_scales_with_vram_budget() {
