@@ -17,11 +17,11 @@ use windows_sys::Win32::Foundation::{
     CloseHandle, ERROR_COMMITMENT_LIMIT, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::System::Memory::{
-    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_EXTENDED_PARAMETER,
+    CreateFileMappingW, MEM_ADDRESS_REQUIREMENTS, MEM_COMMIT, MEM_DECOMMIT, MEM_EXTENDED_PARAMETER,
     MEM_PRESERVE_PLACEHOLDER, MEM_RELEASE, MEM_REPLACE_PLACEHOLDER, MEM_RESERVE,
     MEM_RESERVE_PLACEHOLDER, MEMORY_BASIC_INFORMATION, MEMORY_MAPPED_VIEW_ADDRESS, MapViewOfFile3,
     MemExtendedParameterAddressRequirements, PAGE_NOACCESS, PAGE_READWRITE, SEC_COMMIT,
-    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualFree, VirtualQueryEx,
+    SEC_RESERVE, UnmapViewOfFile2, VirtualAlloc, VirtualAlloc2, VirtualAllocEx, VirtualFree, VirtualQueryEx,
 };
 use windows_sys::Win32::System::ProcessStatus::{
     K32GetPerformanceInfo, K32GetProcessMemoryInfo, PERFORMANCE_INFORMATION,
@@ -130,12 +130,13 @@ pub extern "system" fn XMemVirtualAlloc(
     let constrained = base.is_null();
     if constrained {
         kind |= MEM_RESERVE;
-        // The GPU side copies only the pages the title wrote since its last
-        // copy (`victory_gpu`, decision 0007); placeholders cannot be
-        // watched (their physical-page views are copied whole).
-        if kind & MEM_RESERVE_PLACEHOLDER == 0 {
-            kind |= MEM_WRITE_WATCH;
-        }
+    }
+    // The GPU side copies only the pages the title wrote since its last copy
+    // (`victory_gpu`, decision 0007). A commit into an existing reservation
+    // keeps the watch made when it was reserved; a new reservation, at an
+    // explicit address too, must ask for one. Placeholders cannot be watched.
+    if kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        kind |= MEM_WRITE_WATCH;
     }
     // SAFETY: the title's own arguments, cleaned of console bits; the
     // parameter points at `requirements`, which outlives the call.
@@ -2003,6 +2004,50 @@ pub extern "system" fn XMemTransferMemory(kind: u32, size: usize) -> BOOL {
     moved.into()
 }
 
+/// The title's own `VirtualAlloc` and `VirtualAllocEx`. The title's allocation
+/// hook uses these directly for graphics heaps, outside `XMemVirtualAlloc`, so
+/// its private reservations need the same write watch as XMem's.
+extern "system" fn title_virtual_alloc(address: *mut c_void, size: usize, kind: u32, protect: u32) -> *mut c_void {
+    // SAFETY: the pseudo handle needs no closing.
+    unsafe { title_virtual_alloc_ex(GetCurrentProcess(), address, size, kind, protect) }
+}
+
+extern "system" fn title_virtual_alloc_ex(
+    process: HANDLE,
+    address: *mut c_void,
+    size: usize,
+    kind: u32,
+    protect: u32,
+) -> *mut c_void {
+    // SAFETY: a pseudo handle needs no closing.
+    let ours = process == unsafe { GetCurrentProcess() };
+    let kind = if ours && kind & MEM_RESERVE != 0 && kind & MEM_RESERVE_PLACEHOLDER == 0 {
+        kind | MEM_WRITE_WATCH
+    } else {
+        kind
+    };
+    if ours && kind & MEM_DECOMMIT != 0 {
+        victory_gpu::title_memory_freed(address as usize, size);
+    }
+    // SAFETY: the title's own arguments; only this process's private
+    // reservations have the host's write-watch flag added.
+    let at = unsafe { VirtualAllocEx(process, address, size, kind, protect) };
+    if ours && !at.is_null() {
+        if kind & (MEM_COMMIT | MEM_RESERVE) != 0 {
+            victory_gpu::title_memory_allocated(at as usize, size);
+        }
+        if size >= 64 << 20 && kind & MEM_RESERVE != 0 {
+            tracing::info!(
+                size,
+                at = format_args!("{at:p}"),
+                kind = format_args!("{kind:#x}"),
+                "the title reserved write-watched memory"
+            );
+        }
+    }
+    at
+}
+
 /// The title's own `VirtualFree`. What the GPU side noted of the memory goes
 /// first: the address may be other memory's the moment it is free.
 extern "system" fn title_virtual_free(address: *mut c_void, size: usize, kind: u32) -> BOOL {
@@ -2020,6 +2065,8 @@ pub(crate) fn module() -> HleModule {
         name: "xmem",
         dlls: &["xmem.dll", "kernel32.dll", "kernelbase.dll", "api-ms-win-core-memory-*"],
         exports: vec![
+            crate::HleExport { name: "VirtualAlloc", address: title_virtual_alloc as *const () as usize },
+            crate::HleExport { name: "VirtualAllocEx", address: title_virtual_alloc_ex as *const () as usize },
             crate::HleExport { name: "VirtualFree", address: title_virtual_free as *const () as usize },
             hle_export!(XMemAlloc),
             hle_export!(XMemFree),
@@ -2049,6 +2096,102 @@ mod tests {
         let process = unsafe { GetCurrentProcess() };
         assert_eq!(XMemVirtualQuery(process, address, &mut info), 1);
         info
+    }
+
+    fn watched_writes(address: *const c_void, len: usize) -> (u32, Vec<usize>) {
+        let mut found = vec![0usize; len / 4096];
+        let mut count = found.len();
+        let mut granularity = 0;
+        // SAFETY: the answer buffer holds `count` addresses.
+        let result = unsafe {
+            windows_sys::Win32::System::Memory::GetWriteWatch(
+                0,
+                address,
+                len,
+                found.as_mut_ptr().cast(),
+                &mut count,
+                &mut granularity,
+            )
+        };
+        (result, found[..count].to_vec())
+    }
+
+    #[test]
+    fn explicit_xmem_reservations_are_write_watched() {
+        // SAFETY: a fresh placeholder, replaced by the reservation under test.
+        let process = unsafe { GetCurrentProcess() };
+        let p = unsafe {
+            VirtualAlloc2(
+                process,
+                std::ptr::null(),
+                4 * MIB,
+                MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+                PAGE_NOACCESS,
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        assert!(!p.is_null());
+        let got = XMemVirtualAlloc(
+            p,
+            4 * MIB,
+            MEM_RESERVE | MEM_COMMIT | MEM_REPLACE_PLACEHOLDER,
+            GRAPHICS | ADDRESS_32BIT,
+            PAGE_READWRITE,
+        );
+        assert_eq!(got, p);
+        // SAFETY: the whole replacement reservation is committed read-write.
+        unsafe { p.cast::<u8>().add(MIB + 123).write_volatile(7) };
+        let (result, found) = watched_writes(p, 4 * MIB);
+        assert_eq!(result, 0);
+        assert_eq!(found, [(p as usize + MIB + 123) & !(4096 - 1)]);
+        // SAFETY: our replacement reservation.
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn title_virtual_alloc_watches_reservations_across_commits() {
+        let p = title_virtual_alloc(std::ptr::null_mut(), 8 * MIB, MEM_RESERVE, PAGE_NOACCESS);
+        assert!(!p.is_null());
+        let tail = unsafe { p.cast::<u8>().add(4 * MIB) };
+        // SAFETY: the pseudo handle needs no closing.
+        let process = unsafe { GetCurrentProcess() };
+        let committed = title_virtual_alloc_ex(process, tail.cast(), 4 * MIB, MEM_COMMIT, PAGE_READWRITE);
+        assert_eq!(committed, tail.cast());
+        // SAFETY: the tail is committed read-write.
+        unsafe { tail.add(8192 + 17).write_volatile(9) };
+        let (result, found) = watched_writes(tail.cast(), 4 * MIB);
+        assert_eq!(result, 0);
+        assert_eq!(found, [(tail as usize + 8192 + 17) & !(4096 - 1)]);
+        assert!(
+            !title_virtual_alloc(tail.cast(), 4 * MIB, MEM_DECOMMIT, PAGE_READWRITE).is_null(),
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        assert!(
+            !title_virtual_alloc(tail.cast(), 4 * MIB, MEM_COMMIT, PAGE_READWRITE).is_null(),
+            "{}",
+            std::io::Error::last_os_error()
+        );
+        assert_eq!(watched_writes(tail.cast(), 4 * MIB), (0, Vec::new()));
+        // SAFETY: the recommitted tail is read-write and still watched.
+        unsafe { tail.add(123).write_volatile(11) };
+        assert_eq!(watched_writes(tail.cast(), 4 * MIB), (0, vec![(tail as usize + 123) & !(4096 - 1)]));
+        // SAFETY: our reservation.
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
+    }
+
+    #[test]
+    fn title_virtual_alloc_leaves_placeholders_unwatched() {
+        let p = title_virtual_alloc(
+            std::ptr::null_mut(),
+            4 * MIB,
+            MEM_RESERVE | MEM_RESERVE_PLACEHOLDER,
+            PAGE_NOACCESS,
+        );
+        assert!(!p.is_null(), "{}", std::io::Error::last_os_error());
+        // SAFETY: our placeholder.
+        assert_ne!(title_virtual_free(p, 0, MEM_RELEASE), 0);
     }
 
     #[test]

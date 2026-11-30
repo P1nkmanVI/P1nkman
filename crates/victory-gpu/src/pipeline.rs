@@ -20,7 +20,7 @@ use std::collections::HashMap;
 use std::mem::offset_of;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::object::{self, E_INVALIDARG, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
+use crate::object::{self, E_INVALIDARG, E_NOTIMPL, HRESULT, Iid, Object, PIPELINE, Table, This, guid};
 use crate::resource::PAGEABLE_IIDS;
 
 const PIPELINE_IIDS: [Iid; 4] = [
@@ -881,9 +881,7 @@ pub(crate) struct StreamDesc {
     stream: *const u8,
 }
 
-/// A subobject type's size (type included), and the stage it is if it is a
-/// shader. The console numbers amplification and mesh shaders 23 and 24
-/// (PC: 24 and 25); its own types from 25 on are not sized yet.
+// Scarlett numbers amplification and mesh shaders 23 and 24, unlike PC's 24 and 25.
 fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
     let stage = |name| Some((24, Some(name)));
     match kind {
@@ -897,16 +895,87 @@ fn subobject(kind: u32) -> Option<(usize, Option<&'static str>)> {
         24 => stage("mesh"),
         0 => Some((16, None)),
         12 | 19 => Some((24, None)),
-        7 | 15 => Some((40, None)),
+        7 | 15 | 25 => Some((40, None)),
         8 => Some((336, None)),
         10 => Some((48, None)),
         11 => Some((56, None)),
-        17 => Some((16, None)),
-        21 => Some((64, None)),
-        22 => Some((32, None)),
+        17 | 28 => Some((16, None)),
+        21 | 27 => Some((64, None)),
+        22 | 26 | 29 => Some((32, None)),
         9 | 13 | 14 | 16 | 18 | 20 => Some((8, None)),
         _ => None,
     }
+}
+
+fn validate_stream(stream: &[u8]) -> Result<bool, HRESULT> {
+    if stream.is_empty() {
+        return Err(E_INVALIDARG);
+    }
+    let mut at = 0;
+    let mut stencil = false;
+    let mut masks = [0xff; 2];
+    let mut depth_options = None;
+    while at < stream.len() {
+        let remaining = &stream[at..];
+        let Some(kind) = remaining.first_chunk::<4>() else {
+            tracing::warn!(at, "truncated pipeline subobject header");
+            return Err(E_INVALIDARG);
+        };
+        let kind = u32::from_le_bytes(*kind);
+        let Some((size, _)) = subobject(kind) else {
+            tracing::warn!(kind, at, "unsupported pipeline subobject");
+            return Err(E_NOTIMPL);
+        };
+        if remaining.len() < size {
+            tracing::warn!(
+                kind,
+                at,
+                size,
+                remaining = remaining.len(),
+                "truncated pipeline subobject"
+            );
+            return Err(E_INVALIDARG);
+        }
+        let data = &remaining[4..size];
+        match kind {
+            11 | 21 => {
+                stencil = data[12..16].iter().any(|&b| b != 0);
+                masks = [data[16], data[17]];
+            }
+            25 if data[..32].iter().any(|&b| b != 0) => {
+                // Non-default execution options need separate cached shader translations.
+                tracing::warn!(kind, at, "unsupported pipeline pixel shader options");
+                return Err(E_NOTIMPL);
+            }
+            26 => {
+                if data[..4]
+                    .iter()
+                    .chain(&data[8..16])
+                    .chain(&data[18..22])
+                    .any(|&b| b != 0)
+                {
+                    tracing::warn!(kind, at, "unsupported pipeline depth/stencil options");
+                    return Err(E_NOTIMPL);
+                }
+                depth_options = Some((
+                    data[4..8].iter().any(|&b| b != 0),
+                    [data[16], data[17]],
+                ));
+            }
+            // Console occupancy and scheduling hints do not constrain the host GPU.
+            27..=29 => {}
+            _ => {}
+        }
+        at += size;
+    }
+    if let Some((disabled, back_masks)) = depth_options {
+        if stencil && back_masks != masks {
+            tracing::warn!("independent pipeline stencil masks are not supported");
+            return Err(E_NOTIMPL);
+        }
+        return Ok(disabled);
+    }
+    Ok(false)
 }
 
 /// Device method: a pipeline from a stream; the shaders are kept, and the
@@ -917,32 +986,41 @@ pub(crate) extern "system" fn create_stream(
     iid: *const Iid,
     out: *mut This,
 ) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
+    // SAFETY: the title passes room for the output pointer.
+    unsafe { out.write(std::ptr::null()) };
     // SAFETY: the title passes a description (null is tolerated).
     let Some(desc) = (unsafe { desc.as_ref() }) else {
         return E_INVALIDARG;
     };
-    if desc.stream.is_null() {
+    if desc.stream.is_null() || desc.size > isize::MAX as usize {
         return E_INVALIDARG;
     }
+    // SAFETY: the title owns the stream for the duration of this call.
+    let stream = unsafe { std::slice::from_raw_parts(desc.stream, desc.size) };
+    let bounds_disabled = match validate_stream(stream) {
+        Ok(disabled) => disabled,
+        Err(hr) => return hr,
+    };
     let mut shaders = Vec::new();
     #[cfg(windows)]
     let mut graphics = host::GraphicsState::default();
     let mut at = 0;
-    while at + 8 <= desc.size {
-        // SAFETY: inside the stream the title passes.
+    while at < desc.size {
+        // SAFETY: every subobject was validated before any external pointers are read.
         let kind = unsafe { desc.stream.add(at).cast::<u32>().read_unaligned() };
-        let Some((size, stage)) = subobject(kind) else {
-            tracing::warn!(
-                kind,
-                at,
-                "pipeline subobject of unknown size; the rest is ignored"
-            );
-            break;
-        };
+        let (size, stage) = subobject(kind).expect("validated subobject");
         if let Some(stage) = stage {
-            // SAFETY: a shader subobject has its bytecode at +8.
-            let code = unsafe { &*desc.stream.add(at + 8).cast::<Bytecode>() };
-            shaders.extend(copy(stage, code));
+            // SAFETY: the complete bytecode descriptor is inside the validated subobject.
+            let code = unsafe {
+                desc.stream
+                    .add(at + 8)
+                    .cast::<Bytecode>()
+                    .read_unaligned()
+            };
+            shaders.extend(copy(stage, &code));
         }
         #[cfg(windows)]
         // SAFETY: a whole subobject of this kind lies at `at`.
@@ -952,7 +1030,12 @@ pub(crate) extern "system" fn create_stream(
         at += size;
     }
     #[cfg(windows)]
-    host::adjust_light_volume(&shaders, &mut graphics);
+    {
+        graphics.depth_bounds &= !bounds_disabled;
+        host::adjust_light_volume(&shaders, &mut graphics);
+    }
+    #[cfg(not(windows))]
+    let _ = bounds_disabled;
     hand_out(
         shaders,
         #[cfg(windows)]
@@ -1078,6 +1161,222 @@ mod tests {
             &pipeline(q).shaders[1]
         ));
         assert_eq!(slot::<extern "system" fn(This) -> u32>(p, 0x10)(p), 0);
+    }
+
+    fn stream_chunk(kind: u32, size: usize) -> Vec<u8> {
+        let mut chunk = vec![0; size];
+        chunk[..4].copy_from_slice(&kind.to_le_bytes());
+        chunk
+    }
+
+    fn shader_chunk(kind: u32, bytes: &[u8]) -> Vec<u8> {
+        let mut chunk = stream_chunk(kind, 24);
+        chunk[8..16].copy_from_slice(&(bytes.as_ptr() as u64).to_le_bytes());
+        chunk[16..24].copy_from_slice(&(bytes.len() as u64).to_le_bytes());
+        chunk
+    }
+
+    fn from_stream(stream: &[u8]) -> Result<This, HRESULT> {
+        let desc = StreamDesc {
+            size: stream.len(),
+            stream: stream.as_ptr(),
+        };
+        let mut p = std::ptr::dangling();
+        let hr = create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p);
+        if hr == S_OK {
+            Ok(p)
+        } else {
+            assert!(p.is_null());
+            Err(hr)
+        }
+    }
+
+    #[test]
+    fn console_subobject_strides_include_pointer_alignment() {
+        #[repr(C, align(8))]
+        struct Words<const N: usize> {
+            kind: u32,
+            values: [u32; N],
+        }
+        #[repr(C, align(8))]
+        struct Masks {
+            kind: u32,
+            flags: [u32; 4],
+            values: [u8; 6],
+        }
+        for (kind, size) in [
+            (25, size_of::<Words<8>>()),
+            (26, size_of::<Masks>()),
+            (27, size_of::<Words<15>>()),
+            (28, size_of::<Words<3>>()),
+            (29, size_of::<Words<6>>()),
+        ] {
+            assert_eq!(subobject(kind), Some((size, None)));
+            assert_eq!(size % 8, 0);
+        }
+    }
+
+    #[test]
+    fn console_subobjects_keep_following_shaders_and_state() {
+        let (vs, ps) = ([1u8, 2, 3], [4u8, 5]);
+        for (kind, size) in [(25, 40), (26, 32), (27, 64), (28, 16), (29, 32)] {
+            let mut extension = stream_chunk(kind, size);
+            if kind == 25 {
+                extension[36..40].fill(0xa5);
+            }
+            if kind == 26 {
+                extension[20..22].fill(0xff);
+                extension[26..32].fill(0xa5);
+            }
+            let mut stream = shader_chunk(1, &vs);
+            stream.extend(extension);
+            stream.extend(shader_chunk(2, &ps));
+            let mut sample_mask = stream_chunk(9, 8);
+            sample_mask[4..8].copy_from_slice(&0x1234u32.to_le_bytes());
+            stream.extend(sample_mask);
+            let p = from_stream(&stream).unwrap();
+            assert_eq!(
+                shaders(p),
+                [("vertex", vs.to_vec()), ("pixel", ps.to_vec())]
+            );
+            #[cfg(windows)]
+            assert_eq!(
+                pipeline(p).host.graphics.as_deref().unwrap().sample_mask,
+                0x1234
+            );
+            assert_eq!(release(p), 0);
+        }
+    }
+
+    #[test]
+    fn streams_reject_every_truncated_known_subobject() {
+        for kind in 0..=29 {
+            let (size, _) = subobject(kind).unwrap();
+            let chunk = stream_chunk(kind, size);
+            for end in 0..size {
+                assert_eq!(
+                    validate_stream(&chunk[..end]),
+                    Err(E_INVALIDARG),
+                    "kind {kind}, end {end}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_streams_never_create_partial_pipelines() {
+        let mut unreadable_shader = stream_chunk(1, 24);
+        unreadable_shader[8..16].copy_from_slice(&1u64.to_le_bytes());
+        unreadable_shader[16..24].copy_from_slice(&1u64.to_le_bytes());
+        for kind in [30, 100, 101, 102, u32::MAX] {
+            let mut stream = unreadable_shader.clone();
+            stream.extend(stream_chunk(kind, 8));
+            assert_eq!(from_stream(&stream), Err(E_NOTIMPL));
+        }
+        for tail in [vec![0], stream_chunk(2, 16)] {
+            let mut stream = unreadable_shader.clone();
+            stream.extend(tail);
+            assert_eq!(from_stream(&stream), Err(E_INVALIDARG));
+        }
+        assert_eq!(from_stream(&[]), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn unsupported_execution_options_are_rejected() {
+        for word in 0..8 {
+            let mut stream = stream_chunk(25, 40);
+            stream[4 + word * 4] = 1;
+            assert_eq!(from_stream(&stream), Err(E_NOTIMPL));
+        }
+        for byte in [4, 12, 16, 22, 23, 24, 25] {
+            let mut stream = stream_chunk(26, 32);
+            stream[byte] = 1;
+            assert_eq!(from_stream(&stream), Err(E_NOTIMPL));
+        }
+    }
+
+    #[test]
+    fn depth_options_are_resolved_after_the_final_depth_state() {
+        let mut depth = stream_chunk(21, 64);
+        depth[16..20].copy_from_slice(&1u32.to_le_bytes());
+        depth[20..22].copy_from_slice(&[0x3a, 0xf0]);
+        depth[56..60].copy_from_slice(&1u32.to_le_bytes());
+        let mut options = stream_chunk(26, 32);
+        options[8..12].copy_from_slice(&1u32.to_le_bytes());
+        options[20..22].copy_from_slice(&[0x3a, 0xf0]);
+        let mut before = options.clone();
+        before.extend(&depth);
+        let mut after = depth.clone();
+        after.extend(&options);
+        for stream in [&before, &after] {
+            assert_eq!(validate_stream(stream), Ok(true));
+            let p = from_stream(stream).unwrap();
+            #[cfg(windows)]
+            {
+                let g = pipeline(p).host.graphics.as_deref().unwrap();
+                assert!(!g.depth_bounds);
+                assert_eq!(
+                    [g.depth.StencilReadMask, g.depth.StencilWriteMask],
+                    [0x3a, 0xf0]
+                );
+                let q = from_stream(&depth).unwrap();
+                let base = pipeline(q).host.graphics.as_deref().unwrap();
+                assert!(base.depth_bounds);
+                assert_ne!(g.describe(), base.describe());
+                assert_eq!(release(q), 0);
+            }
+            assert_eq!(release(p), 0);
+        }
+        options[20] ^= 1;
+        let mut unsupported = options;
+        unsupported.extend(&depth);
+        assert_eq!(from_stream(&unsupported), Err(E_NOTIMPL));
+        depth[16..20].fill(0);
+        unsupported.truncate(32);
+        unsupported.extend(depth);
+        assert_eq!(validate_stream(&unsupported), Ok(true));
+    }
+
+    #[test]
+    fn unaligned_stream_bytecode_is_read_without_references() {
+        let bytes = [3u8, 4, 5];
+        let stream = shader_chunk(2, &bytes);
+        let mut storage = vec![0u8; stream.len() + 8];
+        let start = (1usize.wrapping_sub(storage.as_ptr() as usize)) & 7;
+        storage[start..start + stream.len()].copy_from_slice(&stream);
+        let unaligned = &storage[start..start + stream.len()];
+        assert_eq!(unaligned.as_ptr() as usize % 8, 1);
+        let p = from_stream(unaligned).unwrap();
+        assert_eq!(shaders(p), [("pixel", bytes.to_vec())]);
+        assert_eq!(release(p), 0);
+    }
+
+    #[test]
+    fn invalid_stream_descriptions_clear_the_output() {
+        let mut p = std::ptr::dangling();
+        assert_eq!(
+            create_stream(std::ptr::null(), std::ptr::null(), &PIPELINE_IIDS[0], &mut p),
+            E_INVALIDARG
+        );
+        assert!(p.is_null());
+        for (stream, size) in [(std::ptr::null(), 8), (std::ptr::dangling(), usize::MAX)] {
+            let desc = StreamDesc { stream, size };
+            p = std::ptr::dangling();
+            assert_eq!(
+                create_stream(std::ptr::null(), &desc, &PIPELINE_IIDS[0], &mut p),
+                E_INVALIDARG
+            );
+            assert!(p.is_null());
+        }
+        assert_eq!(
+            create_stream(
+                std::ptr::null(),
+                std::ptr::null(),
+                &PIPELINE_IIDS[0],
+                std::ptr::null_mut()
+            ),
+            E_INVALIDARG
+        );
     }
 
     /// The stream layout the title builds (title+0x86f090): root
