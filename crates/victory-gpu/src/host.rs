@@ -1357,14 +1357,20 @@ fn card_clock_watch(clock: &'static CardClock) {
 
 /// For the frame-rate line: [`CARD_CLOCK_US`] per frame, `ms` being the
 /// frame's time.
-fn card_clock_line(frames: f64, ms: f64) {
+fn card_clock_line(frames: f64, ms: f64) -> f64 {
     gaps::report();
     let [idle, behind, stood] = [0, 1, 2].map(|i| CARD_CLOCK_US[i].swap(0, Ordering::Relaxed) as f64 / 1000.0 / frames);
+    let busy = if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 };
+    if let Some(t) = p1nkman_telemetria::Telemetria::se_pedido() {
+        t.medir(p1nkman_telemetria::Medida::CardBusyPct, busy);
+        t.medir(p1nkman_telemetria::Medida::SubmitWaitSettleMs, stood);
+    }
     tracing::info!(
         "the card's clock per frame: nothing of ours queued {idle:.1} ms (the card about {:.0}% busy by this count), \
          {behind:.1} ms of that while the submitting thread was working (the card idle behind us), the rest outside marked submit work; the submitting thread stood waiting for the card {stood:.1} ms",
-        if ms > 0.0 { (100.0 * (1.0 - idle / ms)).clamp(0.0, 100.0) } else { 0.0 }
+        busy
     );
+    busy
 }
 
 /// Of the preparing: title memory copies (microseconds, bytes) and texture
@@ -5089,7 +5095,7 @@ mod relay_tests {
             seed ^= seed << 13;
             seed ^= seed >> 17;
             seed ^= seed << 5;
-            if seed % 3 == 0 && !held.is_empty() {
+            if seed.is_multiple_of(3) && !held.is_empty() {
                 ring.give_back(held.pop_front().unwrap());
                 continue;
             }
@@ -15950,8 +15956,6 @@ struct Meter {
     budget: pacing::Window,
     samples: Option<Vec<u128>>,
     intervals: Vec<f32>,
-    /// The caption the window had, once read.
-    caption: Option<Vec<u16>>,
 }
 
 /// The length of each presented frame, in tenths of a millisecond (diagnostics builds):
@@ -16037,7 +16041,6 @@ impl Meter {
             budget: pacing::Window::default(),
             samples: std::env::var_os("VICTORY_FRAME_SAMPLES").filter(|v| v == "1").map(|_| Vec::new()),
             intervals: Vec::with_capacity(512),
-            caption: None,
         }
     }
 
@@ -16088,6 +16091,10 @@ impl Meter {
             }
         });
         self.frames += 1;
+        if let Some(t) = p1nkman_telemetria::Telemetria::se_pedido() {
+            t.quadro();
+        }
+        crate::barra::presented();
         crate::cardmeter::collect();
         self.table_slot_frames += 1;
         #[cfg(feature = "diagnostics")]
@@ -16115,6 +16122,7 @@ impl Meter {
         if elapsed < std::time::Duration::from_secs(1) {
             return;
         }
+        let worst_ms = self.intervals.iter().copied().fold(0.0_f32, f32::max) as f64;
         #[cfg(feature = "diagnostics")]
         self.each.add(&self.intervals);
         frame_times_line(&mut self.intervals);
@@ -16163,6 +16171,13 @@ impl Meter {
             COPY_BACK[i].swap(0, Ordering::Relaxed) as f64 / [1e3, 1e6][i] / frames
         });
         let dropped = crate::draw::take_dropped() as f64 / frames;
+        if let Some(t) = p1nkman_telemetria::Telemetria::se_pedido() {
+            use p1nkman_telemetria::Medida;
+            t.medir(Medida::DrawsPerFrame, draws);
+            t.medir(Medida::DroppedNoPipeline, dropped);
+            t.medir(Medida::TexturesWaiting, crate::draw::HEAP_TEXTURES_WAITING.load(Ordering::Relaxed) as f64);
+            t.medir(Medida::TexturesUnmapped, crate::draw::HEAP_TEXTURES_AWAY.load(Ordering::Relaxed) as f64);
+        }
         let indirect = crate::list::take_indirect() as f64 / frames;
         let left_out = crate::pipeline::take_left_out() as f64 / frames;
         let mesh_largest = MESH_GROUPS[0].swap(0, Ordering::Relaxed);
@@ -16181,7 +16196,7 @@ impl Meter {
         crate::queue::behind_line(frames);
         crate::streamline::line(frames);
         crate::resource::slot_evict_line();
-        card_clock_line(frames, ms);
+        let gpu_pct = card_clock_line(frames, ms);
         crate::cardmeter::line(frames);
         two_queues::line(frames);
         #[cfg(feature = "diagnostics")]
@@ -16684,44 +16699,18 @@ impl Meter {
                 }
             }
         }
-        if self.caption.is_none() {
-            // The window's own text, read without a message.
-            let mut buffer = vec![0u16; 512];
-            // SAFETY: a window handle and a buffer of that length.
-            let n = unsafe { InternalGetWindowText(hwnd, &mut buffer) };
-            buffer.truncate(n.max(0) as usize);
-            self.caption = Some(buffer);
+        crate::barra::second(hwnd, &[], crate::barra::Figures { fps, ms, worst_ms, draws, gpu_pct, fg_per: crate::streamline::shown_per_frame() });
+    }
+}
+
+/// Apply the P1nkman icon to the title window.
+pub(crate) fn set_title_icon(hwnd: HWND) {
+    let png = include_bytes!("p1nkman.png");
+    for which in [ICON_BIG, ICON_SMALL] {
+        // SAFETY: embedded PNG data and a live window handle.
+        if let Ok(icon) = unsafe { CreateIconFromResourceEx(png, true, 0x0003_0000, 0, 0, LR_DEFAULTCOLOR) } {
+            unsafe { SendMessageW(hwnd, WM_SETICON, Some(WPARAM(which as usize)), Some(LPARAM(icon.0 as isize))) };
         }
-        let Some(caption) = &self.caption else { return };
-        // With frame generation showing more frames than are rendered, both rates.
-        let text = match crate::streamline::shown_per_frame() {
-            1 => format!(" | VIctory-NVIDIA {fps:.0} fps {ms:.1} ms/frame {draws:.0} draws/frame"),
-            per => format!(" | VIctory-NVIDIA {fps:.0} fps (frame gen {:.0} fps) {ms:.1} ms/frame {draws:.0} draws/frame", fps * f64::from(per)),
-        };
-        let mut text: Vec<u16> = caption.iter().copied().chain(text.encode_utf16()).collect();
-        text.push(0);
-        // Setting the text waits for the window's thread (a title thread,
-        // which may not pump for a while), so a thread of ours does it and
-        // presenting never waits; it takes the newest text when free.
-        static PENDING: Mutex<Option<(usize, Vec<u16>)>> = Mutex::new(None);
-        static SETTER: std::sync::Once = std::sync::Once::new();
-        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = Some((hwnd.0 as usize, text));
-        SETTER.call_once(|| {
-            let _ = std::thread::Builder::new()
-                .name("victory-caption".into())
-                .spawn(|| {
-                    loop {
-                        let next = PENDING.lock().unwrap_or_else(|e| e.into_inner()).take();
-                        match next {
-                            // SAFETY: a window handle and a NUL-terminated text.
-                            Some((hwnd, text)) => unsafe {
-                                let _ = SetWindowTextW(HWND(hwnd as *mut _), PCWSTR(text.as_ptr()));
-                            },
-                            None => std::thread::sleep(std::time::Duration::from_millis(100)),
-                        }
-                    }
-                });
-        });
     }
 }
 
@@ -17937,6 +17926,12 @@ impl Host {
         let Some([own, shared]) = self.video_memory_groups() else {
             return;
         };
+        if let Some(t) = p1nkman_telemetria::Telemetria::se_pedido() {
+            use p1nkman_telemetria::Medida;
+            t.medir(Medida::VramBudgetMib, own[0] as f64 / 1048576.0);
+            t.medir(Medida::VramDedicatedUsedMib, own[1] as f64 / 1048576.0);
+            t.medir(Medida::VramSharedUsedMib, shared[1] as f64 / 1048576.0);
+        }
         tracing::info!(
             "video memory as the system counts it, {}: the card's own: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved; the PC's shared with the card: budget {} MB, in use {} MB, {} MB could still be reserved, {} MB reserved (the layer reserves none)",
             when,

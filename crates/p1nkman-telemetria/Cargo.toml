@@ -1,0 +1,20 @@
+[package]
+name = "p1nkman-telemetria"
+version = "0.1.0"
+edition = "2021"
+description = "Produtor de telemetria do P1nkman: contadores atômicos, anel lock-free e named pipe local somente leitura (MVP-2 do Painel)"
+license = "MIT"
+
+[dependencies]
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = [
+    "Win32_Foundation",
+    "Win32_Security",
+    "Win32_Security_Authorization",
+    "Win32_Storage_FileSystem",
+    "Win32_System_IO",
+    "Win32_System_Pipes",
+    "Win32_System_ProcessStatus",
+    "Win32_System_Threading",
+] }

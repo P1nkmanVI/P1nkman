@@ -22,6 +22,13 @@ mod alias_rt;
 #[cfg(windows)]
 mod barstat;
 mod ambient;
+/// Initializes optional monitoring before rendering begins.
+#[cfg(windows)]
+pub fn iniciar_telemetria() {
+    let _ = p1nkman_telemetria::Telemetria::se_pedido();
+}
+#[cfg(windows)]
+mod barra;
 #[cfg(windows)]
 mod mirror;
 #[cfg(all(windows, feature = "diagnostics"))]

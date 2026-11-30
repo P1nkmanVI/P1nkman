@@ -44,6 +44,10 @@ const EXCEPTIONS: &[(&str, &str)] = &[
         "tools/native-dstorage-bridge/bridge.cpp",
         "C++ source of the opt-in DirectStorage bridge DLL from PR #2157 (nawnie), merged by the owner: our own code, no title bytes; only its .cpp type is off the allowlist",
     ),
+    ("crates/victory-gpu/src/p1nkman.png", "P1nkman window icon"),
+    ("apps/victory/p1nkman.ico", "P1nkman executable icon"),
+    ("apps/victory/p1nkman.rc", "P1nkman Windows resource manifest"),
+    ("docs/progresso.gif", "P1nkman README progress bar, drawn by scripts/gerar-progresso.ps1"),
 ];
 
 /// Signatures of formats that must never be committed.

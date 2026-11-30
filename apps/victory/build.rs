@@ -23,6 +23,17 @@ fn main() {
             println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
             println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
             println!("cargo:rustc-link-arg-bins=delayimp.lib");
+            println!("cargo:rerun-if-changed=p1nkman.rc");
+            println!("cargo:rerun-if-changed=p1nkman.ico");
+            let output = std::path::PathBuf::from(std::env::var_os("OUT_DIR").unwrap()).join("p1nkman.res");
+            let status = std::process::Command::new("rc.exe")
+                .arg("/nologo")
+                .arg(format!("/fo{}", output.display()))
+                .arg("p1nkman.rc")
+                .status()
+                .expect("Windows SDK rc.exe is required to embed the P1nkman icon");
+            assert!(status.success(), "Windows SDK rc.exe failed");
+            println!("cargo:rustc-link-arg-bin=victory={}", output.display());
         }
         _ => {
             let out = std::env::var("OUT_DIR").expect("cargo sets OUT_DIR");

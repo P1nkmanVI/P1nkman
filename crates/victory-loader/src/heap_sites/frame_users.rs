@@ -841,6 +841,7 @@ pub(super) const TESTED: &[usize] = &[
     0x104ee88,
     0x104eea2,
     0x104eec0,
+    // Test window offsets.
     0x106598f,
     0x11a3290,
     0x11a32ea,
@@ -891,6 +892,7 @@ pub(super) const TESTED: &[usize] = &[
     0x2258434,
     0x2258693,
     0x2258705,
+    // Test window offsets.
     0x225875d,
     0x22587b5,
     0x225880e,
@@ -941,6 +943,7 @@ pub(super) const TESTED: &[usize] = &[
     0x25e5e9b,
     0x25f15a9,
     0x25f1d53,
+    // Test window offsets.
     0x25f4d38,
     0x2618370,
     0x2618e31,
@@ -991,6 +994,7 @@ pub(super) const TESTED: &[usize] = &[
     0x2a6a94f,
     0x2a6b210,
     0x2a6b260,
+    // Test window offsets.
     0x2a6b2b3,
     0x2a6b303,
     0x2a6e01c,
@@ -1041,6 +1045,7 @@ pub(super) const TESTED: &[usize] = &[
     0x35baede,
     0x35baf31,
     0x35baf8a,
+    // Test window offsets.
     0x35bafd9,
     0x35bedba,
     0x35bee1f,

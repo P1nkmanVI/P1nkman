@@ -330,6 +330,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ccd077a3f06e5fc42b04bb59f70d5fe0cdb2c119eef0e240af7e287180ee23ba"
 
 [[package]]
+name = "p1nkman-telemetria"
+version = "0.1.0"
+dependencies = [
+ "windows-sys",
+]
+
+[[package]]
 name = "pin-project-lite"
 version = "0.2.18"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -658,6 +665,7 @@ dependencies = [
  "victory-core",
  "victory-formats",
  "victory-game",
+ "victory-gpu",
  "victory-hle",
  "victory-loader",
  "victory-pe",
@@ -703,6 +711,7 @@ dependencies = [
  "anyhow",
  "blake3",
  "mimalloc",
+ "p1nkman-telemetria",
  "tempfile",
  "tracing",
  "victory-formats",

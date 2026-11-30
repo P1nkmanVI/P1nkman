@@ -29,8 +29,8 @@ const EVERY: Duration = Duration::from_millis(500);
 const GLYPH: (u32, u32) = (5, 7);
 const CELL: (u32, u32) = (6, 9);
 /// Characters in a line, lines, and the box's rim in dots.
-const COLUMNS: u32 = 40;
-const LINES: u32 = 13;
+const COLUMNS: u32 = 55;
+const LINES: u32 = 10;
 const RIM: u32 = 3;
 
 /// Graphs under the text (FPS, the game's CPU, its memory, the card's
@@ -119,7 +119,7 @@ pub(super) struct Shape {
 }
 
 /// The numbers panel's box.
-const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: GRAPHS };
+const PANEL: Shape = Shape { columns: COLUMNS, lines: LINES, graphs: 0 };
 
 /// The box's size in pixels, a dot being `scale` of them each way.
 const fn size(shape: Shape, scale: u32) -> (u32, u32) {
@@ -136,7 +136,7 @@ fn scale(height: u32) -> u32 {
 }
 
 /// Whether a dot of the picture of `lines` and `graphs` is white.
-fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
+fn lit(lines: &[Vec<u8>], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> bool {
     let (Some(x), Some(y)) = (x.checked_sub(RIM), y.checked_sub(RIM)) else {
         return false;
     };
@@ -146,7 +146,7 @@ fn lit(lines: &[String], graphs: &[Vec<f32>], shape: Shape, x: u32, y: u32) -> b
     if x % CELL.0 >= GLYPH.0 || y % CELL.1 >= GLYPH.1 || x / CELL.0 >= shape.columns {
         return false;
     }
-    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.as_bytes().get((x / CELL.0) as usize)) else {
+    let Some(&c) = lines.get((y / CELL.1) as usize).and_then(|l| l.get((x / CELL.0) as usize)) else {
         return false;
     };
     (glyph(c.to_ascii_uppercase())[(y % CELL.1) as usize] >> (GLYPH.0 - 1 - x % CELL.0)) & 1 != 0
@@ -178,13 +178,14 @@ fn graph_lit(graphs: &[Vec<f32>], shape: Shape, x: u32, below: u32) -> bool {
 
 /// The box as rows of `pitch` bytes.
 fn painted(lines: &[String], graphs: &[Vec<f32>], shape: Shape, scale: u32, colours: [&[u8]; 2], pitch: usize) -> Vec<u8> {
+    let lines: Vec<Vec<u8>> = lines.iter().map(|line| line.chars().map(|c| u8::try_from(c).unwrap_or(b'?')).collect()).collect();
     let (width, height) = size(shape, scale);
     let bytes = colours[0].len();
     let mut out = vec![0; pitch * height as usize];
     for y in 0..height / scale {
         let top = pitch * (y * scale) as usize;
         for x in 0..width / scale {
-            let colour = colours[usize::from(lit(lines, graphs, shape, x, y))];
+            let colour = colours[usize::from(lit(&lines, graphs, shape, x, y))];
             for i in 0..scale {
                 let at = top + (x * scale + i) as usize * bytes;
                 out[at..at + bytes].copy_from_slice(colour);
@@ -316,12 +317,12 @@ const LEGEND: &str = "GRAPHS 2 MIN: FPS/60 CPU RAM/PC VRAM";
 fn generated(fps: f64, reading: crate::streamline::FramegenReading) -> String {
     use crate::streamline::FramegenReading;
     match reading {
-        FramegenReading::Off => "FRAME GEN OFF".to_owned(),
-        FramegenReading::Dlss(None) => "FRAME GEN ON  WAITING FOR PRESENT".to_owned(),
+        FramegenReading::Off => "GERAÇÃO DE QUADROS DESATIVADA".to_owned(),
+        FramegenReading::Dlss(None) => "GERAÇÃO AGUARDANDO APRESENTAÇÃO".to_owned(),
         FramegenReading::Dlss(Some(per)) => {
-            format!("FRAME GEN ON {per}X  SHOWN {:.1} FPS", fps * f64::from(per))
+            format!("GERAÇÃO {per}X  EXIBIDOS {:.1} FPS", fps * f64::from(per))
         }
-        FramegenReading::Fsr => "FSR 3 FRAME GEN ON  TARGET 2X".to_owned(),
+        FramegenReading::Fsr => "GERAÇÃO FSR 3 ATIVA  META 2X".to_owned(),
     }
 }
 
@@ -340,7 +341,7 @@ fn upscaler(dlss: Option<(&str, Option<char>)>) -> String {
 /// `output` the picture's size.
 fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u32, u32), host: &Host) -> Vec<String> {
     let gb = |bytes: u64| bytes as f64 / (1u64 << 30) as f64;
-    let (_, private) = process_memory();
+    let (working, private) = process_memory();
     let [budget, used, _, shared] = host.video_memory().unwrap_or_default();
     let idle = (c[1] / 1e3).min(ms);
     let fps = 1e3 / ms.max(0.001);
@@ -351,8 +352,8 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
     let dlss = crate::streamline::upscaled_lately();
     let size = |[w, h]: [u32; 2]| format!("{w}X{h}");
     let picture = match dlss {
-        Some((_, scene, out, _)) => format!("SCENE {}  OUTPUT {}", size(scene), size(out)),
-        None => format!("OUTPUT {}", size([output.0, output.1])),
+        Some((_, scene, out, _)) => format!("CENA {}  SAÍDA {}", size(scene), size(out)),
+        None => format!("SAÍDA {}", size([output.0, output.1])),
     };
     // Which ray tracing runs: the card's own (DXR, `VICTORY_HW_RT=1`), ours
     // in shaders (`VICTORY_BVH_BUILDER=1`), or none.
@@ -361,23 +362,30 @@ fn text(c: &[f64; COUNTERS], ms: f64, worst: f64, cost: f64, pc: Pc, output: (u3
     } else if std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1") {
         "RAY TRACING SOFTWARE"
     } else {
-        "RAY TRACING OFF"
+        "RAY TRACING DESLIGADO"
     };
     let [cpu, free] = pc_lines(pc);
     vec![
-        format!("FPS {fps:.1}  FRAME {ms:.1} MS  LONGEST {worst:.0}"),
+        format!("FPS {fps:.1}  QUADRO {ms:.1} MS  MAIOR {worst:.0}"),
         format!("{console}  BUILD {}", env!("VICTORY_BUILD")).to_uppercase(),
         picture,
         upscaler(dlss.map(|(mode, _, _, preset)| (mode, preset))),
         generated(fps, crate::streamline::framegen_reading()),
         rays.to_owned(),
-        format!("GPU BUSY {:.1} MS  WAITS FOR GPU {:.1}", ms - idle, c[3] / 1e3),
-        format!("DRAWS {:.0}  DROPPED {:.0}", c[10], c[8]),
-        format!("RAM {:.1} GB", gb(private)),
-        format!("VRAM {:.1}/{:.1} GB  SHARED {:.1}", gb(used), gb(budget), gb(shared)),
+        format!("DESENHOS {:.0}  DESCARTADOS {:.0}", c[10], c[8]),
+        format!("ENVIO OCUPADO {:.1}  ESPERA GPU {:.1}", c[0] / 1e3, c[3] / 1e3),
+        format!("GPU OCUPADA {:.1}  OCIOSA POR NÓS {:.1}", ms - idle, c[2] / 1e3),
+        if cfg!(feature = "diagnostics") {
+            format!("GRAVAÇÃO {:.0} MS  RETORNO {:.1}", c[9] / 1e6, c[5] / 1e3)
+        } else {
+            format!("RETORNO {:.1} MS", c[5] / 1e3)
+        },
+        format!("MB ENVIO {:.0}  TEXTURAS {:.0}  RETORNO {:.0}", c[7] / 1e6, c[4] / 1e6, c[6] / 1e6),
+        format!("RAM {:.1} GB  NA MEMÓRIA {:.1}", gb(private), gb(working)),
+        format!("VRAM {:.1}/{:.1} GB  COMPARTILHADA {:.1}", gb(used), gb(budget), gb(shared)),
         cpu,
         free,
-        format!("THIS PANEL {:.0} US A FRAME", cost),
+        format!("ESTE PAINEL {:.0} US POR QUADRO", cost),
         LEGEND.to_owned(),
     ]
 }
@@ -732,6 +740,8 @@ const FIRST_START: [&str; 2] = [
 /// Whether this is the first start of this build here: its mark
 /// (`%LOCALAPPDATA%\victory\advisor-shown\<build>`) is written now, so the next start is not.
 /// `VICTORY_ADVISOR_FIRST=0`: never shown by itself.
+// P1nkman: o aviso de primeiro início fica desligado (`first: false` abaixo); a função fica para o merge com a referência.
+#[allow(dead_code)]
 fn first_start_of_build() -> bool {
     if std::env::var_os("VICTORY_ADVISOR_FIRST").is_some_and(|v| v == "0") {
         return false;
@@ -859,7 +869,7 @@ impl Advisor {
             changed: false,
             buffers: None,
             failed: false,
-            first: first_start_of_build(),
+            first: false,
             first_since: None,
         }
     }
@@ -1014,12 +1024,12 @@ mod tests {
     #[test]
     fn generated_frames_are_told() {
         use crate::streamline::FramegenReading::*;
-        assert_eq!(generated(27.5, Off), "FRAME GEN OFF");
-        assert_eq!(generated(27.5, Dlss(None)), "FRAME GEN ON  WAITING FOR PRESENT");
-        assert_eq!(generated(27.5, Dlss(Some(0))), "FRAME GEN ON 0X  SHOWN 0.0 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(1))), "FRAME GEN ON 1X  SHOWN 27.5 FPS");
-        assert_eq!(generated(27.5, Dlss(Some(2))), "FRAME GEN ON 2X  SHOWN 55.0 FPS");
-        assert_eq!(generated(27.5, Fsr), "FSR 3 FRAME GEN ON  TARGET 2X");
+        assert_eq!(generated(27.5, Off), "GERAÇÃO DE QUADROS DESATIVADA");
+        assert_eq!(generated(27.5, Dlss(None)), "GERAÇÃO AGUARDANDO APRESENTAÇÃO");
+        assert_eq!(generated(27.5, Dlss(Some(0))), "GERAÇÃO 0X  EXIBIDOS 0.0 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(1))), "GERAÇÃO 1X  EXIBIDOS 27.5 FPS");
+        assert_eq!(generated(27.5, Dlss(Some(2))), "GERAÇÃO 2X  EXIBIDOS 55.0 FPS");
+        assert_eq!(generated(27.5, Fsr), "GERAÇÃO FSR 3 ATIVA  META 2X");
         assert!(generated(999.9, Dlss(Some(6))).len() <= COLUMNS as usize);
     }
 
@@ -1058,11 +1068,12 @@ mod tests {
     /// a column with no sample yet is dark but for the dotted bottom line.
     #[test]
     fn graphs_are_bars_of_their_samples() {
-        let lines: Vec<String> = Vec::new();
+        let lines: Vec<Vec<u8>> = Vec::new();
         let graphs = vec![vec![0.0, 1.0], vec![0.5]];
+        let shape = Shape { graphs: GRAPHS, ..PANEL };
         let top = RIM + LINES * CELL.1;
         let right = RIM + COLUMNS * CELL.0 - 1;
-        let at = |x: u32, y: u32| lit(&lines, &graphs, PANEL, x, y);
+        let at = |x: u32, y: u32| lit(&lines, &graphs, shape, x, y);
         // First graph, newest sample 1.0: lit from its top down.
         assert!(at(right, top));
         assert!(at(right, top + GRAPH - 2));
@@ -1080,7 +1091,7 @@ mod tests {
         // The gap between graphs is dark.
         assert!(!at(right, top + GRAPH));
         // The box holds the graphs.
-        let (_, height) = size(PANEL, 1);
+        let (_, height) = size(shape, 1);
         assert_eq!(height, top + GRAPHS * (GRAPH + GRAPH_GAP) + RIM);
     }
 

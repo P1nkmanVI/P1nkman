@@ -150,6 +150,9 @@ pub(crate) fn log(frames: f64) {
         return;
     }
     let ms = |i: usize| s[i] / 1000.0;
+    if let Some(t) = p1nkman_telemetria::Telemetria::se_pedido() {
+        t.medir(p1nkman_telemetria::Medida::LandingTheRestMs, ms(stat::REST));
+    }
     let mb = |v: f64| v / (1 << 20) as f64;
     tracing::info!(
         "landing per frame (VICTORY_LAND={}, {} threads): which pieces to fetch {:.2} ms, then the fetches (the relay's line); \

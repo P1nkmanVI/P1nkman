@@ -1,21 +1,20 @@
-<!-- Thanks for the pull request. Please label it (pr-fix, pr-feature, pr-performance,
-pr-diagnostics, pr-refactor, pr-docs or pr-tests, plus the area labels), or put the label
-in the title, like [pr-fix]. -->
+## Problema e mudança
 
-Fixes #
+<!-- O que acontecia, o que mudou e por quê? Relacione a issue quando houver. -->
 
-## What it changes
+## Evidências e validação
 
-<!-- What was wrong, and what this does about it. -->
+- Testes/comandos executados e resultado:
+- Testes não executados ou ignorados e motivo:
+- Cena, versão, configuração, GPU/driver e antes/depois, quando pertinente:
+- Impacto visual, de desempenho, memória e estabilidade, quando pertinente:
 
-## How it was tested
+## Compatibilidade e riscos
 
-- GPU and profile (Series X or S, resolution, DLSS, frame generation, ray tracing):
-- Before:
-- After:
-- For shader changes, the wave sizes tested (32 and/or 64 lanes):
-- `cargo test` passed for the crates it touches: yes / no
+<!-- Informe se a mudança é específica de fabricante, o que foi testado ou não em outras GPUs e riscos de regressão. Marque não aplicável quando couber. -->
 
-## Checked for overlap
+## Origem externa
 
-- [ ] I searched the open pull requests for the same issue and for the files this touches. Related: #
+<!-- Para código adaptado de fork, commit ou PR: links, autoria, licença, dependências e modificações; caso contrário, marque não aplicável. -->
+
+Respeite a [política de dados](https://github.com/P1nkmanVI/P1nkman/blob/main/docs/asset-policy.md): não inclua arquivos do jogo nem materiais derivados proibidos.

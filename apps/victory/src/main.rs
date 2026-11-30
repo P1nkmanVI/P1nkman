@@ -329,7 +329,7 @@ fn check_d3d12_beside() {
 
 #[derive(Parser)]
 #[command(
-    name = "victory",
+    name = "P1nkman",
     version,
     about = "Run an Xbox Series title natively on Windows"
 )]
@@ -632,6 +632,7 @@ fn main() -> Result<()> {
                 play::preload(&ready.exe, ready.warmup_mark.as_deref());
             }
             victory_core::logging::init("info");
+            victory_gpu::iniciar_telemetria();
             // F1's MFG UNLOCKER: the mod, before the layer makes its device or loads Streamline.
             play::load_mfg();
             // Other mods, each in its own place: after MFG's slot, before the title runs.
