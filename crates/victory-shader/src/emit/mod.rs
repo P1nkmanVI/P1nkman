@@ -457,41 +457,273 @@ pub fn with_wide_first<R>(on: bool, f: impl FnOnce() -> R) -> R {
 /// with that on for every program, 8,551 pixel programs of the title that
 /// already translated came out changed (an extra evaluation in each), for
 /// the sake of 9 that did not translate.
-pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
-    match translate_plain(container) {
-        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
-            lower::with_first_half_pairs(|| translate_plain(container))
+/// `VICTORY_SHADER_TIME=1`: where `translate` spends its time, summed over
+/// every program (nanoseconds per stage), and how often the wave64 retry
+/// path ran, printed every 4096 programs. Off, a branch per stage.
+#[doc(hidden)]
+pub mod time {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::time::Instant;
+
+    pub const NATIVE: usize = 0;
+    pub const SPILL: usize = 1;
+    pub const STRUCTURE: usize = 2;
+    pub const RESOURCE: usize = 3;
+    pub const IO: usize = 4;
+    pub const EMIT: usize = 5;
+    /// Inside `Lower::run`: setup before the block walk (coherence, halves,
+    /// order, loop headers).
+    pub const LOWER_PRE: usize = 6;
+    /// Sections, inputs and the mesh prologue.
+    pub const LOWER_MID: usize = 7;
+    /// The per-block instruction walk.
+    pub const LOWER_BLOCKS: usize = 8;
+    /// `fill_phis`.
+    pub const LOWER_PHIS: usize = 9;
+    /// `s.finish()`: module write and clean-up passes.
+    pub const LOWER_FINISH: usize = 10;
+    /// Inside `structure`: the per-instruction mask pass.
+    pub const STRUCT_MASKS: usize = 11;
+    /// The per-block reachability fixpoint.
+    pub const STRUCT_PATHS: usize = 12;
+    /// Join checking.
+    pub const STRUCT_JOINS: usize = 13;
+    /// The final `Structured` build.
+    pub const STRUCT_FINISH: usize = 14;
+    pub const STAGES: usize = 15;
+    pub const NAMES: [&str; STAGES] = [
+        "native", "spill", "structure", "resource", "io", "emit", "lower-pre",
+        "lower-mid", "lower-blocks", "lower-phis", "lower-finish", "struct-masks",
+        "struct-paths", "struct-joins", "struct-finish",
+    ];
+
+    static NANOS: [AtomicU64; STAGES] = [const { AtomicU64::new(0) }; STAGES];
+    static PROGRAMS: AtomicU64 = AtomicU64::new(0);
+    /// `emit_program` calls: more than one per program on a retried wave64.
+    static EMITS: AtomicU64 = AtomicU64::new(0);
+    /// Programs that entered the wave64 retry path at all.
+    static RETRIES: AtomicU64 = AtomicU64::new(0);
+    /// Programs translated a second time for first-half pairs.
+    pub static FIRST_HALF: AtomicU64 = AtomicU64::new(0);
+    /// `Lower::run` attempts: more than one per program when a phi needs
+    /// another pass (`lower_counted`'s retry loop).
+    pub static LOWER_RUNS: AtomicU64 = AtomicU64::new(0);
+    /// Why `Lower::run` was retried, counted.
+    static RETRY_WHY: std::sync::Mutex<std::collections::BTreeMap<&'static str, u64>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    /// Time and count per lowered instruction name.
+    static INST: std::sync::Mutex<std::collections::BTreeMap<&'static str, (u64, u64)>> =
+        std::sync::Mutex::new(std::collections::BTreeMap::new());
+    /// `structure` fixpoint rounds beyond the first, per program.
+    pub static STRUCT_ROUNDS: AtomicU64 = AtomicU64::new(0);
+    /// `paths()` fixpoint iterations.
+    pub static PATH_ITERS: AtomicU64 = AtomicU64::new(0);
+    /// Guard lookups and computations in `structure::finish`.
+    pub static GUARD_HITS: AtomicU64 = AtomicU64::new(0);
+    pub static GUARD_MISS: AtomicU64 = AtomicU64::new(0);
+
+    pub fn on() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| std::env::var_os("VICTORY_SHADER_TIME").is_some_and(|v| v == "1"))
+    }
+
+    /// Runs `f` as stage `stage`, adding its time when timing is on.
+    pub fn stage<R>(stage: usize, f: impl FnOnce() -> R) -> R {
+        if !on() {
+            return f();
         }
-        other => other,
+        let began = Instant::now();
+        let r = f();
+        NANOS[stage].fetch_add(began.elapsed().as_nanos() as u64, Ordering::Relaxed);
+        r
+    }
+
+    /// One `emit_program` call.
+    pub fn emit_call() {
+        if on() {
+            EMITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// The wave64 retry path was entered for a program.
+    pub fn wave64_retry() {
+        if on() {
+            RETRIES.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One `Lower::new().run()` attempt inside `lower`.
+    pub fn lower_run() {
+        if on() {
+            LOWER_RUNS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `f` as the lowering of instruction `name`.
+    pub fn inst<R>(name: &'static str, f: impl FnOnce() -> R) -> R {
+        if !on() {
+            return f();
+        }
+        let began = Instant::now();
+        let r = f();
+        let nanos = began.elapsed().as_nanos() as u64;
+        let mut m = INST.lock().unwrap();
+        let e = m.entry(name).or_default();
+        e.0 += nanos;
+        e.1 += 1;
+        r
+    }
+
+    /// A `structure::finish` guard cache hit/miss.
+    pub fn guard_hit() {
+        if on() {
+            GUARD_HITS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    /// A `structure::finish` guard computed.
+    pub fn guard_miss() {
+        if on() {
+            GUARD_MISS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One `paths()` fixpoint iteration.
+    pub fn path_iter() {
+        if on() {
+            PATH_ITERS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// One extra `structure` fixpoint round.
+    pub fn struct_round() {
+        if on() {
+            STRUCT_ROUNDS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    /// A `Lower::run` retry, with what the phi lacked.
+    pub fn retry_why(why: &'static str) {
+        if on() {
+            *RETRY_WHY.lock().unwrap().entry(why).or_default() += 1;
+        }
+    }
+
+    /// A program counted, with the summary every 4096.
+    pub fn program() {
+        if !on() {
+            return;
+        }
+        let n = PROGRAMS.fetch_add(1, Ordering::Relaxed) + 1;
+        if n % 4096 != 0 {
+            return;
+        }
+        let mut line = format!("shader-time {n} programs:");
+        for (i, name) in NAMES.iter().enumerate() {
+            line.push_str(&format!(" {name} {:.1}s", NANOS[i].load(Ordering::Relaxed) as f64 / 1e9));
+        }
+        line.push_str(&format!(
+            "; emit calls {} ({} per program), wave64 retries {}, first-half retries {}, lower runs {}",
+            EMITS.load(Ordering::Relaxed),
+            EMITS.load(Ordering::Relaxed) as f64 / n as f64,
+            RETRIES.load(Ordering::Relaxed),
+            FIRST_HALF.load(Ordering::Relaxed),
+            LOWER_RUNS.load(Ordering::Relaxed),
+        ));
+        eprintln!("{line}");
+    }
+
+    /// The totals so far, for a run's end (`VICTORY_SHADER_TIME=1` only).
+    pub fn report() -> Option<String> {
+        if !on() {
+            return None;
+        }
+        let n = PROGRAMS.load(Ordering::Relaxed);
+        if n == 0 {
+            return None;
+        }
+        let mut line = format!("shader-time {n} programs:");
+        for (i, name) in NAMES.iter().enumerate() {
+            line.push_str(&format!(" {name} {:.2}s", NANOS[i].load(Ordering::Relaxed) as f64 / 1e9));
+        }
+        line.push_str(&format!(
+            "; emit calls {} ({:.2} per program), wave64 retries {}, first-half retries {}, lower runs {}",
+            EMITS.load(Ordering::Relaxed),
+            EMITS.load(Ordering::Relaxed) as f64 / n as f64,
+            RETRIES.load(Ordering::Relaxed),
+            FIRST_HALF.load(Ordering::Relaxed),
+            LOWER_RUNS.load(Ordering::Relaxed),
+        ));
+        let guard = RETRY_WHY.lock().unwrap();
+        let mut whys: Vec<_> = guard.iter().collect();
+        whys.sort_by_key(|(_, n)| std::cmp::Reverse(**n));
+        for (why, n) in whys.iter().take(6) {
+            line.push_str(&format!("; retry {n}x {why}"));
+        }
+        drop(guard);
+        let guard = INST.lock().unwrap();
+        let mut insts: Vec<_> = guard.iter().collect();
+        insts.sort_by_key(|(_, v)| std::cmp::Reverse(v.0));
+        for (name, (nanos, count)) in insts.iter().take(12) {
+            line.push_str(&format!("; inst {name} {:.1}s x{count}", *nanos as f64 / 1e9));
+        }
+        line.push_str(&format!(
+            "; structure rounds {}, path iters {}, guards {}/{}",
+            STRUCT_ROUNDS.load(Ordering::Relaxed),
+            PATH_ITERS.load(Ordering::Relaxed),
+            GUARD_HITS.load(Ordering::Relaxed),
+            GUARD_MISS.load(Ordering::Relaxed)
+        ));
+        Some(line)
     }
 }
 
+pub fn translate(container: &[u8]) -> Result<HostShader, ShaderError> {
+    let r = match translate_plain(container) {
+        Err(ShaderError::Unsupported { what, .. }) if what == lower::FIRST_HALF => {
+            time::FIRST_HALF.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            lower::with_first_half_pairs(|| translate_plain(container))
+        }
+        other => other,
+    };
+    r
+}
+
+/// The `VICTORY_SHADER_TIME=1` totals so far, if it is on.
+pub fn timing_report() -> Option<String> {
+    time::report()
+}
+
 fn translate_plain(container: &[u8]) -> Result<HostShader, ShaderError> {
-    let c = Container::parse(container)?;
-    let dxil = c
-        .part(FourCC::DXIL)
-        .or(c.part(FourCC::ACCC))
-        .ok_or(ShaderError::Malformed("no DXIL part"))?;
-    let native = crate::native_programs(dxil.data)?
-        .into_iter()
-        .find(|p| {
-            matches!(
-                p.stage,
-                HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
-            )
-        })
-        .ok_or(ShaderError::Unsupported {
-            offset: 0,
-            what: "a container without a vertex, pixel, compute or mesh program",
-        })?;
-    let p = crate::spill::build(&native)?;
+    let (c, native) = time::stage(time::NATIVE, || {
+        let c = Container::parse(container)?;
+        let dxil = c
+            .part(FourCC::DXIL)
+            .or(c.part(FourCC::ACCC))
+            .ok_or(ShaderError::Malformed("no DXIL part"))?;
+        let native = crate::native_programs(dxil.data)?
+            .into_iter()
+            .find(|p| {
+                matches!(
+                    p.stage,
+                    HwStage::Vs | HwStage::Ps | HwStage::Cs | HwStage::Ms
+                )
+            })
+            .ok_or(ShaderError::Unsupported {
+                offset: 0,
+                what: "a container without a vertex, pixel, compute or mesh program",
+            })?;
+        Ok::<_, ShaderError>((c, native))
+    })?;
+    let p = time::stage(time::SPILL, || crate::spill::build(&native))?;
     // Structurisation first: tracing per-lane descriptors needs it (its
     // failure is reported after the earlier stages').
-    let st = structure::structure(&p);
-    let res = resource::track(&p, &native.layout, native.stage, st.as_ref().ok())?;
-    let io = io::raise(&p, &native)?;
+    let st = time::stage(time::STRUCTURE, || structure::structure(&p));
+    let res = time::stage(time::RESOURCE, || {
+        resource::track(&p, &native.layout, native.stage, st.as_ref().ok())
+    })?;
+    let io = time::stage(time::IO, || io::raise(&p, &native))?;
     let st = st?;
-    emit(&c, &native, &p, &st, &io, &res)
+    time::stage(time::EMIT, || emit(&c, &native, &p, &st, &io, &res))
 }
 
 /// Emits a program whose earlier stages already ran.
@@ -503,6 +735,7 @@ pub fn emit(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<HostShader, ShaderError> {
+    time::program();
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
     let original = emit_program(c, native, p, st, io, res);
@@ -520,6 +753,7 @@ pub fn emit(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
+        time::wave64_retry();
         // (the blocks the program as it is wanted every lane in)
         let mut base_needs = lower::take_needs();
         let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
@@ -1011,6 +1245,7 @@ fn emit_program(
     io: &io::Io,
     res: &resource::Resources,
 ) -> Result<(HostShader, Option<u32>), ShaderError> {
+    time::emit_call();
     let sig = |fourcc| -> Result<Vec<container::SigElement>, ShaderError> {
         match c.part(fourcc) {
             Some(part) => signature(part.data),
