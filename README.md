@@ -16,7 +16,7 @@ Começamos em 24 de novembro de 2026 testando diferentes bases, ajustes gráfico
 
 🇧🇷 Em 30 de novembro de 2026 o P1nkman passou para a base **VIctory on NVIDIA**, que traz DLSS, geração de quadros (DLSS e FSR 3), o perfil Series X e o Series S, e um caminho de memória e de texturas bem mais maduro. Agora trabalhamos em fluidez e estabilidade do tempo de quadro, sem abrir mão da qualidade visual e das texturas 3D. A janela mostra FPS, tempo por quadro, pior quadro recente, estimativas de GPU e CPU, RAM do processo, draws e tempo de execução.
 
-**Desempenho medido:** na base nova, rodadas repetidas da mesma cena de referência (Ryzen 7 5700X3D, RTX 5060 Ti 16 GB, perfil Series S, sem geração de quadros) ficaram em torno de **23 FPS**, com mediana de cerca de 42 ms por quadro. Esse resultado não garante o mesmo em outras cenas ou computadores. Comparações de FPS precisam da mesma cena, configuração, hardware e estado de cache.
+**Desempenho medido:** na base nova, rodadas repetidas da mesma cena de referência (Ryzen 7 5700X3D, RTX 5060 Ti 16 GB, perfil Series S, sem geração de quadros) ficaram em torno de **23 FPS**, com mediana de cerca de 42 ms por quadro: acima da meta anterior de 20 FPS. A próxima meta é **30 FPS**. Esse resultado não garante o mesmo em outras cenas ou computadores. Comparações de FPS precisam da mesma cena, configuração, hardware e estado de cache.
 
 ## 📊 Progresso
 
@@ -24,19 +24,22 @@ Começamos em 24 de novembro de 2026 testando diferentes bases, ajustes gráfico
 
 **~85% — estimativa subjetiva do criador**, apresentada como visão geral do andamento. Não é porcentagem de funcionalidades verificadas, de campanha concluída, de compatibilidade nem previsão de prazo. A barra é visual; para mudar o valor, rode `scripts\gerar-progresso.ps1 -Porcentagem 90` e o GIF é refeito.
 
-### 🎯 Roteiro: 20 FPS com qualidade consistente
+### 🎯 Roteiro: 30 FPS com qualidade consistente
 
-Meta para as cenas e a configuração de referência, sujeita a medição e validação. Cada etapa será marcada quando seus critérios tiverem evidências reproduzíveis:
+A meta anterior, de 20 FPS, foi superada. A nova meta é **30 FPS sem geração de quadros**: no máximo 30 ms de mediana e 33,3 ms de p99 por quadro, sem perder qualidade de imagem. Cada etapa é marcada quando seus critérios têm evidências reproduzíveis:
 
-- [ ] **Referência:** definir cenas, configuração e medir a versão de comparação.
-- [ ] **Diagnóstico:** identificar os maiores custos de CPU, GPU, memória e sincronização.
+- [x] **Referência:** cenas, configuração e medição repetida, com piso de ruído entre rodadas idênticas.
+- [x] **Diagnóstico:** maiores custos identificados; o quadro está limitado pela CPU, na thread de submissão.
+- [x] **Marco de 20 FPS:** ~23 FPS medidos em rodadas repetidas na cena de referência.
+- [ ] **Submissão (CPU):** reduzir atualizações e cópias para a placa e o envio das listas até 30 ms de mediana.
+- [ ] **Picos e texturas:** eliminar travadas e texturas atrasadas até 33,3 ms de p99.
 - [ ] **Sombras:** investigar e corrigir os blocos escuros nas cenas de referência.
-- [ ] **Personagem:** investigar e corrigir deformações e manchas em movimento.
-- [ ] **Otimizações:** testar melhorias individualmente, preservando a qualidade visual.
-- [ ] **Validação:** repetir medições e verificar save, controles, áudio e estabilidade.
-- [ ] **Meta:** demonstrar 20 FPS conforme o protocolo das cenas de referência.
+- [ ] **Personagem:** investigar e corrigir deformações e manchas em movimento, inclusive nas cabeças.
+- [ ] **Mar:** corrigir os retângulos escuros na água em placas NVIDIA.
+- [ ] **Validação:** repetir medições numa sessão longa e verificar save, controles, áudio e estabilidade.
+- [ ] **Meta:** demonstrar 30 FPS conforme o protocolo das cenas de referência.
 
-O checklist acompanha entregas comprovadas; ele **não calcula** a estimativa de 85% acima. Veja o [roteiro e os critérios](docs/roteiro-20-fps.md), a [issue principal](https://github.com/P1nkmanVI/P1nkman/issues/1) e suas tarefas para colaboradores e agentes.
+O checklist acompanha entregas comprovadas; ele **não calcula** a estimativa de 85% acima. Veja o [roteiro e os critérios](docs/roteiro-30-fps.md), a [issue principal](https://github.com/P1nkmanVI/P1nkman/issues/1) e suas tarefas para colaboradores e agentes.
 
 ### O que ainda estamos investigando
 
